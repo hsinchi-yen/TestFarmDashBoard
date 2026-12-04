@@ -3,6 +3,7 @@ const CONSOLE_POLL_INTERVAL_MS = 10000;
 const MAX_CONCURRENT_JOBS = 5;
 
 let cache = {};
+let cachedViews = [];
 let pollingInterval = null;
 let consolePollingInterval = null;
 let pollInFlight = false;
@@ -42,15 +43,23 @@ async function pollOnce(store, jenkins) {
   try {
     console.log(`[${new Date().toISOString()}] Polling Jenkins...`);
 
-    // Fetch nodes status first
-    const nodes = await jenkins.fetchNodesStatus(jenkinsConfig);
+    // Fetch nodes status and Jenkins views in parallel
+    const [nodes, views] = await Promise.all([
+      jenkins.fetchNodesStatus(jenkinsConfig),
+      typeof jenkins.fetchViews === 'function' ? jenkins.fetchViews(jenkinsConfig) : Promise.resolve([])
+    ]);
+    if (Array.isArray(views) && views.length > 0) {
+      cachedViews = views;
+    }
+
     const nodeStatusMap = {};
     nodes.forEach(n => {
       nodeStatusMap[n.displayName] = n.offline;
     });
 
     const cards = store.getCards();
-    const jobNames = [...new Set(cards.map(c => c.jobName).filter(Boolean))];
+    const viewJobNames = cachedViews.flatMap(v => Array.isArray(v.jobNames) ? v.jobNames : []);
+    const jobNames = [...new Set([...cards.map(c => c.jobName), ...viewJobNames].filter(Boolean))];
 
     await mapWithConcurrency(jobNames, MAX_CONCURRENT_JOBS, async (jobName) => {
       try {
@@ -195,6 +204,34 @@ function getCachedData() {
   return cache;
 }
 
+function getCachedViews() {
+  return cachedViews;
+}
+
+async function refreshJob(store, jenkins, jobName) {
+  const jenkinsConfig = store.getJenkinsConfig();
+  if (!jenkinsConfig.url || !jobName) return null;
+  try {
+    const detail = await jenkins.fetchJobDetail(jenkinsConfig, jobName);
+    if (!detail) return null;
+    const previous = cache[jobName];
+    if (previous) {
+      detail.nodeName = detail.nodeName || previous.nodeName || 'Unknown';
+      detail.nodeOffline = detail.nodeOffline !== undefined ? detail.nodeOffline : !!previous.nodeOffline;
+      if (detail.lastBuild && detail.lastBuild.building &&
+          previous.lastBuild && previous.lastBuild.number === detail.lastBuild.number &&
+          previous.consoleStatus) {
+        detail.consoleStatus = previous.consoleStatus;
+      }
+    }
+    cache[jobName] = detail;
+    return detail;
+  } catch (err) {
+    console.error(`Error refreshing job ${jobName}:`, err.message);
+    return null;
+  }
+}
+
 function setCachedJob(jobName, detail) {
   if (jobName && detail) cache[jobName] = detail;
 }
@@ -216,6 +253,8 @@ module.exports = {
   startPolling,
   pollOnce,
   getCachedData,
+  getCachedViews,
+  refreshJob,
   setCachedJob,
   removeCachedJob,
   getLastPollAt,

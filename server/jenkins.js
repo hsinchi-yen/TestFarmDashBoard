@@ -246,11 +246,443 @@ async function fetchNodesStatus(jenkinsConfig) {
   }
 }
 
+async function fetchViews(jenkinsConfig) {
+  const { username, password } = jenkinsConfig;
+  const base = normalizeUrl(jenkinsConfig.url);
+  if (!base) return [];
+
+  try {
+    const response = await jenkinsFetch(
+      `${base}/api/json?tree=views[name,url,jobs[name,color]]`,
+      username,
+      password
+    );
+    if (!response.ok) {
+      console.error(`Failed to fetch Jenkins views: ${response.status}`);
+      return [];
+    }
+    const data = await response.json();
+    const views = Array.isArray(data.views) ? data.views : [];
+    return views
+      .filter(v => v && v.name)
+      .map(v => ({
+        name: v.name,
+        url: v.url || '',
+        jobNames: Array.isArray(v.jobs) ? v.jobs.map(j => j && j.name).filter(Boolean) : []
+      }));
+  } catch (error) {
+    console.error('Error fetching Jenkins views:', error.message);
+    return [];
+  }
+}
+
+async function fetchJobParameters(jenkinsConfig, jobName) {
+  const { username, password } = jenkinsConfig;
+  const base = normalizeUrl(jenkinsConfig.url);
+  if (!base || !jobName) {
+    throw new Error('Jenkins URL and jobName are required');
+  }
+
+  const encodedJobName = encodeURIComponent(jobName);
+  const tree = [
+    'name',
+    'buildable',
+    'inQueue',
+    'lastBuild[number,building]',
+    'property[parameterDefinitions[name,type,description,defaultParameterValue[value],choices]]'
+  ].join(',');
+
+  const response = await jenkinsFetch(
+    `${base}/job/${encodedJobName}/api/json?tree=${tree}`,
+    username,
+    password
+  );
+  if (!response.ok) {
+    throw new Error(`Failed to fetch job parameters for "${jobName}": HTTP ${response.status}`);
+  }
+  const data = await response.json();
+  const properties = Array.isArray(data.property) ? data.property : [];
+  const parameterDefinitions = [];
+  for (const prop of properties) {
+    if (prop && Array.isArray(prop.parameterDefinitions)) {
+      for (const def of prop.parameterDefinitions) {
+        if (!def || !def.name) continue;
+        parameterDefinitions.push({
+          name: def.name,
+          type: def.type || 'StringParameterDefinition',
+          description: def.description || '',
+          defaultValue: def.defaultParameterValue ? def.defaultParameterValue.value : '',
+          choices: Array.isArray(def.choices) ? def.choices : null
+        });
+      }
+    }
+  }
+
+  return {
+    name: data.name || jobName,
+    buildable: data.buildable !== false,
+    inQueue: !!data.inQueue,
+    building: !!(data.lastBuild && data.lastBuild.building),
+    lastBuildNumber: data.lastBuild ? data.lastBuild.number : null,
+    parameterDefinitions
+  };
+}
+
+async function fetchCrumb(jenkinsConfig) {
+  const { username, password } = jenkinsConfig;
+  const base = normalizeUrl(jenkinsConfig.url);
+  if (!base) return null;
+
+  try {
+    const response = await jenkinsFetch(`${base}/crumbIssuer/api/json`, username, password);
+    if (!response.ok) return null;
+    const data = await response.json();
+    if (data && data.crumbRequestField && data.crumb) {
+      // Jenkins Strict Crumb Issuer binds the crumb to the JSESSIONID cookie
+      // issued on the /crumbIssuer/api/json response; forward it on the POST.
+      let rawCookies = [];
+      if (response.headers && typeof response.headers.getSetCookie === 'function') {
+        rawCookies = response.headers.getSetCookie();
+      } else if (response.headers && typeof response.headers.get === 'function') {
+        const single = response.headers.get('set-cookie');
+        if (single) rawCookies = [single];
+      }
+      const cookie = rawCookies
+        .map(entry => String(entry).split(';')[0].trim())
+        .filter(Boolean)
+        .join('; ');
+      return {
+        field: data.crumbRequestField,
+        crumb: data.crumb,
+        cookie: cookie || null
+      };
+    }
+    return null;
+  } catch (error) {
+    return null;
+  }
+}
+
+function extractQueueIdFromLocation(locationHeader) {
+  if (!locationHeader) return null;
+  const match = String(locationHeader).match(/\/queue\/item\/(\d+)/);
+  return match ? Number(match[1]) : null;
+}
+
+async function triggerJobBuild(jenkinsConfig, jobName, parameters = {}) {
+  const { username, password } = jenkinsConfig;
+  const base = normalizeUrl(jenkinsConfig.url);
+  if (!base || !jobName) {
+    throw new Error('Jenkins URL and jobName are required');
+  }
+
+  const encodedJobName = encodeURIComponent(jobName);
+  const crumb = await fetchCrumb(jenkinsConfig);
+  const headers = {};
+  if (crumb) {
+    headers[crumb.field] = crumb.crumb;
+    if (crumb.cookie) {
+      headers['Cookie'] = crumb.cookie;
+    }
+  }
+
+  const paramEntries = Object.entries(parameters || {}).filter(
+    ([key, value]) => key && value !== undefined && value !== null
+  );
+  const hasParams = paramEntries.length > 0;
+  const endpoint = hasParams
+    ? `${base}/job/${encodedJobName}/buildWithParameters`
+    : `${base}/job/${encodedJobName}/build`;
+
+  const fetchOptions = {
+    method: 'POST',
+    headers
+  };
+
+  if (hasParams) {
+    const body = new URLSearchParams();
+    for (const [key, value] of paramEntries) {
+      body.append(key, String(value));
+    }
+    headers['Content-Type'] = 'application/x-www-form-urlencoded';
+    fetchOptions.body = body.toString();
+  }
+
+  const response = await jenkinsFetch(endpoint, username, password, fetchOptions);
+  if (!response.ok && response.status !== 201 && response.status !== 202 && response.status !== 302) {
+    const bodyText = await response.text().catch(() => '');
+    throw new Error(
+      `Jenkins rejected trigger for "${jobName}" (HTTP ${response.status})${bodyText ? `: ${bodyText.slice(0, 200)}` : ''}`
+    );
+  }
+
+  const queueUrl = response.headers.get('location') || '';
+  const queueId = extractQueueIdFromLocation(queueUrl);
+
+  return {
+    queued: true,
+    queueId,
+    queueUrl,
+    usedParameters: hasParams
+  };
+}
+
+async function fetchQueueItem(jenkinsConfig, queueId) {
+  const { username, password } = jenkinsConfig;
+  const base = normalizeUrl(jenkinsConfig.url);
+  if (!base || !queueId) return null;
+
+  const response = await jenkinsFetch(
+    `${base}/queue/item/${encodeURIComponent(queueId)}/api/json?tree=id,cancelled,why,executable[number,url]`,
+    username,
+    password
+  );
+  if (response.status === 404) {
+    return { expired: true };
+  }
+  if (!response.ok) {
+    throw new Error(`Failed to fetch queue item ${queueId}: HTTP ${response.status}`);
+  }
+  return response.json();
+}
+
+async function fetchBuildStatus(jenkinsConfig, jobName, buildNumber) {
+  const { username, password } = jenkinsConfig;
+  const base = normalizeUrl(jenkinsConfig.url);
+  if (!base || !jobName || !buildNumber) return null;
+
+  const encodedJobName = encodeURIComponent(jobName);
+  const response = await jenkinsFetch(
+    `${base}/job/${encodedJobName}/${buildNumber}/api/json?tree=number,result,building,duration,timestamp,url,fullDisplayName`,
+    username,
+    password
+  );
+  if (!response.ok) {
+    throw new Error(`Failed to fetch build #${buildNumber} for "${jobName}": HTTP ${response.status}`);
+  }
+  return response.json();
+}
+
+const MAX_SUMMARY_CONSOLE_BYTES = 512 * 1024;
+const ROBOT_SUMMARY_LINE_PATTERN = /(\d+)\s+tests?(?:\s+total)?,\s*(\d+)\s+passed,\s*(\d+)\s+failed(?:,\s*(\d+)\s+skipped)?/i;
+
+function parseRobotSummaryFromConsole(consoleText) {
+  const lines = String(consoleText || '')
+    .split(/\r?\n/)
+    .map(cleanConsoleLine);
+
+  let summaryMatch = null;
+  let passedLines = 0;
+  let failedLines = 0;
+  let skippedLines = 0;
+  const failedCases = [];
+  const seenFailed = new Set();
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+
+    const sum = trimmed.match(ROBOT_SUMMARY_LINE_PATTERN);
+    if (sum) {
+      summaryMatch = {
+        total: Number(sum[1]),
+        passed: Number(sum[2]),
+        failed: Number(sum[3]),
+        skipped: sum[4] ? Number(sum[4]) : 0
+      };
+      continue;
+    }
+
+    const resMatch = trimmed.match(CONSOLE_RESULT_PATTERN);
+    if (!resMatch) continue;
+
+    const status = resMatch[1].toUpperCase();
+    const caseName = trimmed.slice(0, resMatch.index).trim();
+    // Skip suite-level banners and standalone tokens
+    if (!caseName || /^[=\-]{3,}$/.test(caseName)) continue;
+
+    if (status === 'PASS') {
+      passedLines += 1;
+    } else if (status === 'FAIL') {
+      failedLines += 1;
+      if (!seenFailed.has(caseName)) {
+        seenFailed.add(caseName);
+        failedCases.push(caseName);
+      }
+    } else if (status === 'SKIP') {
+      skippedLines += 1;
+    }
+  }
+
+  if (summaryMatch) {
+    return {
+      source: 'console-summary',
+      total: summaryMatch.total,
+      passed: summaryMatch.passed,
+      failed: summaryMatch.failed,
+      skipped: summaryMatch.skipped,
+      failedCases: failedCases.slice(0, 50)
+    };
+  }
+
+  const totalFromLines = passedLines + failedLines + skippedLines;
+  return {
+    source: totalFromLines > 0 ? 'console-lines' : 'none',
+    total: totalFromLines,
+    passed: passedLines,
+    failed: failedLines,
+    skipped: skippedLines,
+    failedCases: failedCases.slice(0, 50)
+  };
+}
+
+function collectRobotFailedCases(suites, out = []) {
+  if (!Array.isArray(suites)) return out;
+  for (const suite of suites) {
+    if (!suite) continue;
+    if (Array.isArray(suite.cases)) {
+      for (const tc of suite.cases) {
+        if (tc && String(tc.status || '').toUpperCase() === 'FAIL') {
+          out.push(tc.name || '(Unnamed test)');
+        }
+      }
+    }
+    if (Array.isArray(suite.suites)) {
+      collectRobotFailedCases(suite.suites, out);
+    }
+  }
+  return out;
+}
+
+async function fetchBuildSummary(jenkinsConfig, jobName, buildNumber) {
+  const { username, password } = jenkinsConfig;
+  const base = normalizeUrl(jenkinsConfig.url);
+  if (!base || !jobName || !buildNumber) return null;
+
+  const encodedJobName = encodeURIComponent(jobName);
+  const buildInfo = await fetchBuildStatus(jenkinsConfig, jobName, buildNumber);
+
+  // 1. Robot Framework Plugin API
+  try {
+    const robotRes = await jenkinsFetch(
+      `${base}/job/${encodedJobName}/${buildNumber}/robot/api/json?tree=overallPassed,overallFailed,overallTotal,suites[cases[name,status],suites[cases[name,status]]]`,
+      username,
+      password
+    );
+    if (robotRes.ok) {
+      const robotData = await robotRes.json();
+      if (Number.isFinite(robotData.overallTotal)) {
+        const failedCases = collectRobotFailedCases(robotData.suites).slice(0, 50);
+        const passed = Number(robotData.overallPassed) || 0;
+        const failed = Number(robotData.overallFailed) || 0;
+        const total = Number(robotData.overallTotal) || (passed + failed);
+        const skipped = Math.max(0, total - passed - failed);
+        return {
+          buildNumber,
+          result: buildInfo ? buildInfo.result : null,
+          duration: buildInfo ? buildInfo.duration : null,
+          timestamp: buildInfo ? buildInfo.timestamp : null,
+          buildUrl: (buildInfo && buildInfo.url) || `${base}/job/${encodedJobName}/${buildNumber}/`,
+          source: 'robot-plugin',
+          total,
+          passed,
+          failed,
+          skipped,
+          failedCases
+        };
+      }
+    }
+  } catch (error) {
+    // Fall through to TestReport / Console parser
+  }
+
+  // 2. Jenkins Standard Test Report API
+  try {
+    const reportRes = await jenkinsFetch(
+      `${base}/job/${encodedJobName}/${buildNumber}/testReport/api/json?tree=passCount,failCount,skipCount,suites[cases[name,className,status]]`,
+      username,
+      password
+    );
+    if (reportRes.ok) {
+      const reportData = await reportRes.json();
+      if (Number.isFinite(reportData.passCount) || Number.isFinite(reportData.failCount)) {
+        const passed = Number(reportData.passCount) || 0;
+        const failed = Number(reportData.failCount) || 0;
+        const skipped = Number(reportData.skipCount) || 0;
+        const failedCases = [];
+        for (const suite of (reportData.suites || [])) {
+          for (const tc of (suite.cases || [])) {
+            const st = String(tc.status || '').toUpperCase();
+            if (st === 'FAILED' || st === 'REGRESSION') {
+              failedCases.push(tc.name || tc.className || '(Unnamed test)');
+            }
+          }
+        }
+        return {
+          buildNumber,
+          result: buildInfo ? buildInfo.result : null,
+          duration: buildInfo ? buildInfo.duration : null,
+          timestamp: buildInfo ? buildInfo.timestamp : null,
+          buildUrl: (buildInfo && buildInfo.url) || `${base}/job/${encodedJobName}/${buildNumber}/`,
+          source: 'test-report',
+          total: passed + failed + skipped,
+          passed,
+          failed,
+          skipped,
+          failedCases: failedCases.slice(0, 50)
+        };
+      }
+    }
+  } catch (error) {
+    // Fall through to Console parser
+  }
+
+  // 3. Console output fallback (bounded to the trailing 512 KiB)
+  let consoleSummary = { source: 'none', total: 0, passed: 0, failed: 0, skipped: 0, failedCases: [] };
+  try {
+    const consoleUrl = `${base}/job/${encodedJobName}/${buildNumber}/logText/progressiveText`;
+    let start = 0;
+    try {
+      const head = await jenkinsFetch(`${consoleUrl}?start=0`, username, password, { method: 'HEAD' });
+      const size = Number(head.headers.get('x-text-size'));
+      if (Number.isFinite(size)) {
+        start = Math.max(0, size - MAX_SUMMARY_CONSOLE_BYTES);
+      }
+    } catch (headErr) {
+      start = 0;
+    }
+    const textRes = await jenkinsFetch(`${consoleUrl}?start=${start}`, username, password);
+    if (textRes.ok) {
+      const text = await textRes.text();
+      consoleSummary = parseRobotSummaryFromConsole(text);
+    }
+  } catch (error) {
+    console.error(`Failed to parse console summary for ${jobName} #${buildNumber}:`, error.message);
+  }
+
+  return {
+    buildNumber,
+    result: buildInfo ? buildInfo.result : null,
+    duration: buildInfo ? buildInfo.duration : null,
+    timestamp: buildInfo ? buildInfo.timestamp : null,
+    buildUrl: (buildInfo && buildInfo.url) || `${base}/job/${encodedJobName}/${buildNumber}/`,
+    ...consoleSummary
+  };
+}
+
 module.exports = {
   testConnection,
   fetchAllJobs,
   fetchJobDetail,
   fetchNodesStatus,
+  fetchViews,
+  fetchJobParameters,
+  fetchCrumb,
+  triggerJobBuild,
+  fetchQueueItem,
+  fetchBuildStatus,
+  fetchBuildSummary,
+  parseRobotSummaryFromConsole,
   fetchConsoleStatus,
   parseConsoleChunk,
   normalizeUrl

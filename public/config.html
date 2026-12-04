@@ -41,6 +41,67 @@
       </form>
     </section>
 
+    <!-- AI Assistant (vLLM) Section -->
+    <section class="config-section">
+      <h2>AI Assistant (vLLM) Settings</h2>
+      <p class="section-desc">Used to match board images across kernels and map Jenkins test parameters.</p>
+      <form id="ai-form">
+        <div class="form-group">
+          <label for="ai-base-url">API Base URL</label>
+          <input type="url" id="ai-base-url" placeholder="http://10.20.30.23:8000/v1" required>
+        </div>
+        <div class="form-group">
+          <label for="ai-model">Model</label>
+          <input type="text" id="ai-model" list="ai-model-list" placeholder="Qwen3.8-27B-FP8" required>
+          <datalist id="ai-model-list"></datalist>
+        </div>
+        <div class="form-group">
+          <label for="ai-token">API Token</label>
+          <input type="password" id="ai-token" placeholder="Token is set; leave blank to keep it">
+        </div>
+        <div class="form-actions">
+          <button type="button" id="test-ai-btn" class="btn btn--secondary">Test AI Connection</button>
+          <button type="submit" class="btn btn--primary">Save AI Settings</button>
+        </div>
+        <div id="ai-connection-status" class="connection-status"></div>
+      </form>
+    </section>
+
+    <!-- Image Build Server (SSH) Section -->
+    <section class="config-section">
+      <h2>Image Build Server (SSH) Settings</h2>
+      <p class="section-desc">Used to scan archived OS images under Jenkins builds via SSH/SFTP.</p>
+      <form id="ssh-form">
+        <div class="form-row">
+          <div class="form-group">
+            <label for="ssh-host">Host</label>
+            <input type="text" id="ssh-host" placeholder="10.20.30.18" required>
+          </div>
+          <div class="form-group">
+            <label for="ssh-port">Port</label>
+            <input type="number" id="ssh-port" min="1" max="65535" value="22" required>
+          </div>
+        </div>
+        <div class="form-group">
+          <label for="ssh-user">Username</label>
+          <input type="text" id="ssh-user" placeholder="admin" required>
+        </div>
+        <div class="form-group">
+          <label for="ssh-pass">Password</label>
+          <input type="password" id="ssh-pass" placeholder="Password is set; leave blank to keep it">
+        </div>
+        <div class="form-group">
+          <label for="ssh-base-path">Remote Jobs Path</label>
+          <input type="text" id="ssh-base-path" placeholder="jenkins_home/jobs" required>
+        </div>
+        <div class="form-actions">
+          <button type="button" id="test-ssh-btn" class="btn btn--secondary">Test SSH Connection</button>
+          <button type="submit" class="btn btn--primary">Save SSH Settings</button>
+        </div>
+        <div id="ssh-connection-status" class="connection-status"></div>
+      </form>
+    </section>
+
     <!-- Job Browser Section -->
     <section class="config-section">
       <h2>Add Monitored Job</h2>

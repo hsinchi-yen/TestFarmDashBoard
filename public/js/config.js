@@ -12,6 +12,23 @@ const dom = {
   pass: document.getElementById('jenkins-pass'),
   testBtn: document.getElementById('test-btn'),
   connStatus: document.getElementById('connection-status'),
+
+  aiForm: document.getElementById('ai-form'),
+  aiBaseUrl: document.getElementById('ai-base-url'),
+  aiModel: document.getElementById('ai-model'),
+  aiModelList: document.getElementById('ai-model-list'),
+  aiToken: document.getElementById('ai-token'),
+  testAiBtn: document.getElementById('test-ai-btn'),
+  aiConnStatus: document.getElementById('ai-connection-status'),
+
+  sshForm: document.getElementById('ssh-form'),
+  sshHost: document.getElementById('ssh-host'),
+  sshPort: document.getElementById('ssh-port'),
+  sshUser: document.getElementById('ssh-user'),
+  sshPass: document.getElementById('ssh-pass'),
+  sshBasePath: document.getElementById('ssh-base-path'),
+  testSshBtn: document.getElementById('test-ssh-btn'),
+  sshConnStatus: document.getElementById('ssh-connection-status'),
   
   refreshJobsBtn: document.getElementById('refresh-jobs'),
   jobSelect: document.getElementById('job-select'),
@@ -36,6 +53,10 @@ async function init() {
   
   dom.form.addEventListener('submit', saveJenkinsConfig);
   dom.testBtn.addEventListener('click', testConnection);
+  dom.aiForm.addEventListener('submit', saveAiConfig);
+  dom.testAiBtn.addEventListener('click', testAiConnection);
+  dom.sshForm.addEventListener('submit', saveSshConfig);
+  dom.testSshBtn.addEventListener('click', testSshConnection);
   dom.refreshJobsBtn.addEventListener('click', fetchJobs);
   dom.addJobBtn.addEventListener('click', addSelectedJob);
   dom.jobSelect.addEventListener('change', onJobSelectChange);
@@ -48,6 +69,7 @@ async function init() {
   });
   
   await loadJenkinsConfig();
+  await loadIntegrationsConfig();
   await loadCards();
   await fetchJobs();
 }
@@ -164,6 +186,153 @@ async function saveJenkinsConfig(e) {
     }
   } catch (e) {
     showToast('Failed to save settings', 'error');
+  }
+}
+
+// AI & SSH Image Server Config
+async function loadIntegrationsConfig() {
+  try {
+    const res = await fetch('/api/integrations/config');
+    if (!res.ok) return;
+    const data = await res.json();
+    if (data.ai) {
+      dom.aiBaseUrl.value = data.ai.baseUrl || '';
+      dom.aiModel.value = data.ai.model || 'Qwen3.8-27B-FP8';
+      dom.aiToken.value = '';
+      dom.aiToken.placeholder = data.ai.hasApiToken
+        ? 'Token is set; leave blank to keep it'
+        : 'No API token configured';
+    }
+    if (data.imageServer) {
+      dom.sshHost.value = data.imageServer.host || '';
+      dom.sshPort.value = data.imageServer.port || 22;
+      dom.sshUser.value = data.imageServer.username || '';
+      dom.sshPass.value = '';
+      dom.sshPass.placeholder = data.imageServer.hasPassword
+        ? 'Password is set; leave blank to keep it'
+        : 'No password configured';
+      dom.sshBasePath.value = data.imageServer.remoteBasePath || 'jenkins_home/jobs';
+    }
+  } catch (e) {
+    console.error('Failed to load integrations config', e);
+  }
+}
+
+async function testAiConnection() {
+  dom.aiConnStatus.textContent = 'Testing AI server...';
+  dom.aiConnStatus.className = 'connection-status';
+  try {
+    const res = await fetch('/api/integrations/ai/test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        baseUrl: dom.aiBaseUrl.value,
+        model: dom.aiModel.value,
+        apiToken: dom.aiToken.value
+      })
+    });
+    const data = await res.json();
+    if (data.success) {
+      dom.aiConnStatus.textContent = `✅ ${data.message}`;
+      dom.aiConnStatus.className = 'connection-status success';
+      if (Array.isArray(data.models) && data.models.length) {
+        dom.aiModelList.innerHTML = '';
+        data.models.forEach(modelId => {
+          const opt = document.createElement('option');
+          opt.value = modelId;
+          dom.aiModelList.appendChild(opt);
+        });
+      }
+    } else {
+      dom.aiConnStatus.textContent = `❌ AI connection failed: ${data.message || 'Unknown error'}`;
+      dom.aiConnStatus.className = 'connection-status error';
+    }
+  } catch (e) {
+    dom.aiConnStatus.textContent = `❌ AI connection failed: ${e.message}`;
+    dom.aiConnStatus.className = 'connection-status error';
+  }
+}
+
+async function saveAiConfig(e) {
+  e.preventDefault();
+  try {
+    const payload = {
+      baseUrl: dom.aiBaseUrl.value,
+      model: dom.aiModel.value
+    };
+    if (dom.aiToken.value) payload.apiToken = dom.aiToken.value;
+
+    const res = await fetch('/api/integrations/ai/save', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    if (res.ok) {
+      showToast('AI settings saved');
+      dom.aiToken.value = '';
+      dom.aiToken.placeholder = 'Token is set; leave blank to keep it';
+    } else {
+      showToast('Failed to save AI settings', 'error');
+    }
+  } catch (e) {
+    showToast('Failed to save AI settings', 'error');
+  }
+}
+
+async function testSshConnection() {
+  dom.sshConnStatus.textContent = 'Testing SSH connection...';
+  dom.sshConnStatus.className = 'connection-status';
+  try {
+    const res = await fetch('/api/integrations/ssh/test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        host: dom.sshHost.value,
+        port: Number(dom.sshPort.value) || 22,
+        username: dom.sshUser.value,
+        password: dom.sshPass.value,
+        remoteBasePath: dom.sshBasePath.value
+      })
+    });
+    const data = await res.json();
+    if (data.success) {
+      dom.sshConnStatus.textContent = `✅ ${data.message}`;
+      dom.sshConnStatus.className = 'connection-status success';
+    } else {
+      dom.sshConnStatus.textContent = `❌ SSH connection failed: ${data.message || 'Unknown error'}`;
+      dom.sshConnStatus.className = 'connection-status error';
+    }
+  } catch (e) {
+    dom.sshConnStatus.textContent = `❌ SSH connection failed: ${e.message}`;
+    dom.sshConnStatus.className = 'connection-status error';
+  }
+}
+
+async function saveSshConfig(e) {
+  e.preventDefault();
+  try {
+    const payload = {
+      host: dom.sshHost.value,
+      port: Number(dom.sshPort.value) || 22,
+      username: dom.sshUser.value,
+      remoteBasePath: dom.sshBasePath.value
+    };
+    if (dom.sshPass.value) payload.password = dom.sshPass.value;
+
+    const res = await fetch('/api/integrations/ssh/save', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    if (res.ok) {
+      showToast('SSH image server settings saved');
+      dom.sshPass.value = '';
+      dom.sshPass.placeholder = 'Password is set; leave blank to keep it';
+    } else {
+      showToast('Failed to save SSH settings', 'error');
+    }
+  } catch (e) {
+    showToast('Failed to save SSH settings', 'error');
   }
 }
 

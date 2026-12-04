@@ -23,10 +23,13 @@
         <button data-grid="4x4" class="grid-btn active">4×4</button>
         <button data-grid="5x5" class="grid-btn">5×5</button>
       </div>
-      <div class="page-indicator">
+      <div class="page-indicator" id="single-page-indicator">
+        <button id="page-prev-btn" class="pager-btn" type="button" title="Previous page">‹</button>
         <span class="page-current">1</span> / <span class="page-total">1</span>
+        <button id="page-next-btn" class="pager-btn" type="button" title="Next page">›</button>
       </div>
       <span id="latest-chip" class="latest-chip" style="display:none"></span>
+      <button id="active-runs-chip" class="runs-chip" type="button" style="display:none"></button>
     </div>
     <div class="toolbar__right">
       <span id="current-date" class="current-date"></span>
@@ -36,15 +39,174 @@
     </div>
   </header>
 
+  <!-- View Classification & Dual-Perspective Bar -->
+  <nav class="view-bar" aria-label="Test Farm Views">
+    <div id="view-tabs" class="view-tabs">
+      <!-- Dynamic Jenkins View tabs -->
+    </div>
+    <div class="view-bar__right">
+      <div class="mode-switcher" role="group" aria-label="Board perspective">
+        <button type="button" data-mode="single" class="mode-btn active">Single View</button>
+        <button type="button" data-mode="dual" class="mode-btn">Dual View (Side-by-Side)</button>
+      </div>
+    </div>
+  </nav>
+
   <!-- Dashboard Grid -->
-  <main class="dashboard">
+  <main class="dashboard" id="dashboard-main">
     <div id="card-grid" class="card-grid grid-4x4">
-      <!-- Cards dynamically inserted -->
+      <!-- Cards dynamically inserted in Single View -->
+    </div>
+
+    <div id="dual-board" class="dual-board" hidden>
+      <section id="pane-left" class="board-pane board-pane--active" data-pane="left">
+        <div class="board-pane__header">
+          <div class="board-pane__title-group">
+            <span class="board-pane__badge">L</span>
+            <select id="pane-left-select" class="board-pane__select" aria-label="Left board view"></select>
+            <span id="pane-left-count" class="board-pane__count">0</span>
+          </div>
+          <div class="board-pane__pager">
+            <button type="button" class="pager-btn" data-pane-prev="left" title="Previous page">‹</button>
+            <span id="pane-left-page">1 / 1</span>
+            <button type="button" class="pager-btn" data-pane-next="left" title="Next page">›</button>
+          </div>
+        </div>
+        <div id="card-grid-left" class="card-grid grid-4x4"></div>
+      </section>
+
+      <section id="pane-right" class="board-pane" data-pane="right">
+        <div class="board-pane__header">
+          <div class="board-pane__title-group">
+            <span class="board-pane__badge">R</span>
+            <select id="pane-right-select" class="board-pane__select" aria-label="Right board view"></select>
+            <span id="pane-right-count" class="board-pane__count">0</span>
+          </div>
+          <div class="board-pane__pager">
+            <button type="button" class="pager-btn" data-pane-prev="right" title="Previous page">‹</button>
+            <span id="pane-right-page">1 / 1</span>
+            <button type="button" class="pager-btn" data-pane-next="right" title="Next page">›</button>
+          </div>
+        </div>
+        <div id="card-grid-right" class="card-grid grid-4x4"></div>
+      </section>
     </div>
   </main>
 
+  <!-- AI Image Discovery & Trigger Test Modal -->
+  <div id="trigger-modal" class="modal" style="display:none" role="dialog" aria-modal="true" aria-labelledby="trigger-modal-title">
+    <div class="modal__backdrop" data-close-modal="trigger"></div>
+    <div class="modal__content modal__content--wide">
+      <div class="modal__header">
+        <div>
+          <h3 id="trigger-modal-title">AI Image Discovery &amp; Run Test</h3>
+          <p id="trigger-modal-subtitle" class="modal__subtitle"></p>
+        </div>
+        <div class="modal__header-actions">
+          <button type="button" id="trigger-refresh-btn" class="btn btn--secondary btn--sm" title="Re-scan SSH image server">🔄 Re-scan</button>
+          <button type="button" class="icon-btn" data-close-modal="trigger" title="Close">✕</button>
+        </div>
+      </div>
+
+      <div id="trigger-loading" class="modal-state" style="display:none">
+        <div class="spinner"></div>
+        <p id="trigger-loading-text">Connecting via SSH to scan image server and querying AI model...</p>
+      </div>
+
+      <div id="trigger-error" class="modal-alert modal-alert--error" style="display:none"></div>
+
+      <div id="trigger-results" class="trigger-results" style="display:none">
+        <div id="trigger-busy-warning" class="modal-alert modal-alert--warning" style="display:none"></div>
+
+        <section id="trigger-latest-box" class="ai-latest-box" style="display:none">
+          <div class="ai-latest-box__top">
+            <span class="ai-latest-box__tag">⭐ Latest Recommended Release</span>
+            <span id="trigger-ai-model" class="ai-latest-box__model"></span>
+          </div>
+          <div id="trigger-latest-title" class="ai-latest-box__title"></div>
+          <div id="trigger-latest-meta" class="ai-latest-box__meta"></div>
+          <p id="trigger-latest-reason" class="ai-latest-box__reason"></p>
+        </section>
+
+        <section class="trigger-kernels-section">
+          <div class="trigger-section-head">
+            <h4>Select Software Image Version (Up to 3 Recent Builds per Kernel)</h4>
+          </div>
+          <div id="trigger-kernels" class="kernel-list"></div>
+        </section>
+
+        <section id="trigger-params-section" class="trigger-params-section" style="display:none">
+          <div class="trigger-section-head">
+            <h4>AI-Mapped Jenkins Parameters</h4>
+            <button type="button" id="trigger-preview-btn" class="btn btn--secondary btn--xs">Inspect AI Mapping</button>
+          </div>
+          <div id="trigger-params-body" class="trigger-params-body"></div>
+        </section>
+      </div>
+
+      <div class="modal__footer">
+        <div id="trigger-selected-summary" class="trigger-selected-summary">No image selected</div>
+        <div class="modal__actions">
+          <button type="button" class="btn btn--secondary" data-close-modal="trigger">Cancel</button>
+          <button type="button" id="trigger-submit-btn" class="btn btn--primary" disabled>▶ Run Full Test Suite</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Test Completion Summary Modal -->
+  <div id="summary-modal" class="modal" style="display:none" role="dialog" aria-modal="true" aria-labelledby="summary-modal-title">
+    <div class="modal__backdrop" data-close-modal="summary"></div>
+    <div class="modal__content modal__content--medium">
+      <div class="modal__header">
+        <div>
+          <h3 id="summary-modal-title">Test Run Completed</h3>
+          <p id="summary-modal-subtitle" class="modal__subtitle"></p>
+        </div>
+        <span id="summary-result-badge" class="summary-result-badge">SUCCESS</span>
+      </div>
+
+      <div id="summary-meta" class="summary-meta"></div>
+
+      <div class="summary-kpis">
+        <div class="summary-kpi">
+          <span class="summary-kpi__label">Total</span>
+          <span id="summary-total" class="summary-kpi__value">0</span>
+        </div>
+        <div class="summary-kpi summary-kpi--pass">
+          <span class="summary-kpi__label">Passed</span>
+          <span id="summary-passed" class="summary-kpi__value">0</span>
+        </div>
+        <div class="summary-kpi summary-kpi--fail">
+          <span class="summary-kpi__label">Failed</span>
+          <span id="summary-failed" class="summary-kpi__value">0</span>
+        </div>
+        <div class="summary-kpi summary-kpi--skip">
+          <span class="summary-kpi__label">Skipped</span>
+          <span id="summary-skipped" class="summary-kpi__value">0</span>
+        </div>
+      </div>
+
+      <div id="summary-failed-section" class="summary-failed-section" style="display:none">
+        <h4>Failed Test Cases</h4>
+        <ul id="summary-failed-list" class="summary-failed-list"></ul>
+      </div>
+
+      <div class="modal__footer">
+        <a id="summary-jenkins-link" class="btn btn--secondary" href="#" target="_blank" rel="noopener noreferrer" style="display:none">Open in Jenkins ↗</a>
+        <div class="modal__actions">
+          <button type="button" id="summary-ack-btn" class="btn btn--primary">Close</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Notification -->
+  <div id="toast" class="toast"></div>
+
   <script src="/js/grid-preference.js"></script>
   <script src="/js/trend-history.js"></script>
+  <script src="/js/view-preference.js"></script>
   <script src="/js/dashboard.js"></script>
 </body>
 </html>

@@ -10,6 +10,12 @@ const DEFAULT_ROTATE_SEC = 30;
 const RECENT_HIGHLIGHT_MS = 8 * 60 * 60 * 1000;  // blink the newest finished test for 8h
 const STALE_DATA_MS = 5 * 60 * 1000;             // warn when the poller stops updating
 
+const DUAL_GRID_CAPACITY = {
+  '3x3': 6,
+  '4x4': 8,
+  '5x5': 12
+};
+
 /* ------------------------------------------------------------------ *
  * State
  * ------------------------------------------------------------------ */
@@ -18,8 +24,22 @@ let settings = {
   gridSize: GridPreference.resolveGridSize(preferredGridSize, null),
   autoRotateInterval: DEFAULT_ROTATE_SEC
 };
-let allCards = [];
-let currentPage = 1;
+
+let savedViewPrefs = ViewPreference.loadViewState(localStorage);
+let viewState = {
+  mode: savedViewPrefs.mode || 'single',
+  activeView: savedViewPrefs.activeView || 'ALL Test',
+  leftView: savedViewPrefs.leftView || 'Debian Test Farm',
+  rightView: savedViewPrefs.rightView || 'Yocto Test Farm'
+};
+let focusedPane = 'left';
+
+let configuredCards = [];
+let availableViews = [];
+let jobsByName = {};
+let activeTriggers = [];
+let allKnownCards = [];
+
 let clockOffset = 0;          // serverTime - browser time, corrects a skewed kiosk clock
 let lastPollAt = null;
 let latestCardId = null;      // card holding the most recently finished build
@@ -30,24 +50,133 @@ let dataInterval = null;
 let tickInterval = null;
 let rotationTimeout = null;
 let resizeTimeout = null;
+let toastTimeout = null;
 let idleRaf = 0;
 
-// id -> { el, refs } so refreshes update text in place instead of rebuilding the grid
-const cardNodes = new Map();
+// Trigger & Summary modal state
+let triggerModalCard = null;
+let triggerDiscoveryData = null;
+let selectedImageCandidate = null;
+let activeSummaryTriggerId = null;
+const dismissedTriggerIds = new Set();
+
+// Per-pane state so Single, Left, and Right panes reuse DOM nodes cleanly without flicker
+const panes = {
+  single: {
+    key: 'single',
+    gridEl: document.getElementById('card-grid'),
+    page: 1,
+    cards: [],
+    cardNodes: new Map()
+  },
+  left: {
+    key: 'left',
+    gridEl: document.getElementById('card-grid-left'),
+    page: 1,
+    cards: [],
+    cardNodes: new Map()
+  },
+  right: {
+    key: 'right',
+    gridEl: document.getElementById('card-grid-right'),
+    page: 1,
+    cards: [],
+    cardNodes: new Map()
+  }
+};
 
 const dom = {
+  dashboardMain: document.getElementById('dashboard-main'),
   grid: document.getElementById('card-grid'),
+  dualBoard: document.getElementById('dual-board'),
   gridBtns: document.querySelectorAll('.grid-btn'),
+  modeBtns: document.querySelectorAll('.mode-btn'),
+  viewTabs: document.getElementById('view-tabs'),
+  singlePageIndicator: document.getElementById('single-page-indicator'),
+  pagePrevBtn: document.getElementById('page-prev-btn'),
+  pageNextBtn: document.getElementById('page-next-btn'),
   pageCurrent: document.querySelector('.page-current'),
   pageTotal: document.querySelector('.page-total'),
   lastUpdated: document.querySelector('.last-updated'),
   themeToggle: document.getElementById('theme-toggle'),
   currentDate: document.getElementById('current-date'),
-  latestChip: document.getElementById('latest-chip')
+  latestChip: document.getElementById('latest-chip'),
+  activeRunsChip: document.getElementById('active-runs-chip'),
+  toast: document.getElementById('toast'),
+
+  paneLeft: document.getElementById('pane-left'),
+  paneRight: document.getElementById('pane-right'),
+  paneLeftSelect: document.getElementById('pane-left-select'),
+  paneRightSelect: document.getElementById('pane-right-select'),
+  paneLeftCount: document.getElementById('pane-left-count'),
+  paneRightCount: document.getElementById('pane-right-count'),
+  paneLeftPage: document.getElementById('pane-left-page'),
+  paneRightPage: document.getElementById('pane-right-page'),
+
+  // Trigger modal
+  triggerModal: document.getElementById('trigger-modal'),
+  triggerModalTitle: document.getElementById('trigger-modal-title'),
+  triggerModalSubtitle: document.getElementById('trigger-modal-subtitle'),
+  triggerRefreshBtn: document.getElementById('trigger-refresh-btn'),
+  triggerLoading: document.getElementById('trigger-loading'),
+  triggerLoadingText: document.getElementById('trigger-loading-text'),
+  triggerError: document.getElementById('trigger-error'),
+  triggerResults: document.getElementById('trigger-results'),
+  triggerBusyWarning: document.getElementById('trigger-busy-warning'),
+  triggerLatestBox: document.getElementById('trigger-latest-box'),
+  triggerAiModel: document.getElementById('trigger-ai-model'),
+  triggerLatestTitle: document.getElementById('trigger-latest-title'),
+  triggerLatestMeta: document.getElementById('trigger-latest-meta'),
+  triggerLatestReason: document.getElementById('trigger-latest-reason'),
+  triggerKernels: document.getElementById('trigger-kernels'),
+  triggerParamsSection: document.getElementById('trigger-params-section'),
+  triggerPreviewBtn: document.getElementById('trigger-preview-btn'),
+  triggerParamsBody: document.getElementById('trigger-params-body'),
+  triggerSelectedSummary: document.getElementById('trigger-selected-summary'),
+  triggerSubmitBtn: document.getElementById('trigger-submit-btn'),
+
+  // Summary modal
+  summaryModal: document.getElementById('summary-modal'),
+  summaryModalTitle: document.getElementById('summary-modal-title'),
+  summaryModalSubtitle: document.getElementById('summary-modal-subtitle'),
+  summaryResultBadge: document.getElementById('summary-result-badge'),
+  summaryMeta: document.getElementById('summary-meta'),
+  summaryTotal: document.getElementById('summary-total'),
+  summaryPassed: document.getElementById('summary-passed'),
+  summaryFailed: document.getElementById('summary-failed'),
+  summarySkipped: document.getElementById('summary-skipped'),
+  summaryFailedSection: document.getElementById('summary-failed-section'),
+  summaryFailedList: document.getElementById('summary-failed-list'),
+  summaryJenkinsLink: document.getElementById('summary-jenkins-link'),
+  summaryAckBtn: document.getElementById('summary-ack-btn')
 };
 
 function now() {
   return Date.now() + clockOffset;
+}
+
+function escapeHtml(value) {
+  return String(value == null ? '' : value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function showToast(message, type = 'success') {
+  if (!dom.toast) return;
+  dom.toast.textContent = message;
+  dom.toast.className = `toast toast--${type} show`;
+  clearTimeout(toastTimeout);
+  toastTimeout = setTimeout(() => {
+    dom.toast.classList.remove('show');
+  }, 4000);
+}
+
+function isAnyModalOpen() {
+  return (dom.triggerModal && dom.triggerModal.style.display !== 'none') ||
+    (dom.summaryModal && dom.summaryModal.style.display !== 'none');
 }
 
 /* ------------------------------------------------------------------ *
@@ -61,6 +190,75 @@ async function init() {
     btn.addEventListener('click', (e) => setGridSize(e.currentTarget.dataset.grid));
   });
 
+  dom.modeBtns.forEach(btn => {
+    btn.addEventListener('click', (e) => setViewMode(e.currentTarget.dataset.mode));
+  });
+
+  if (dom.pagePrevBtn) {
+    dom.pagePrevBtn.addEventListener('click', () => renderPane(panes.single, panes.single.page - 1));
+  }
+  if (dom.pageNextBtn) {
+    dom.pageNextBtn.addEventListener('click', () => renderPane(panes.single, panes.single.page + 1));
+  }
+
+  dom.paneLeftSelect.addEventListener('change', (e) => {
+    setFocusedPane('left');
+    viewState.leftView = e.target.value;
+    ViewPreference.saveViewState(localStorage, { leftView: viewState.leftView });
+    syncViewControls();
+    rebuildAndRenderBoards({ rebuild: true });
+  });
+
+  dom.paneRightSelect.addEventListener('change', (e) => {
+    setFocusedPane('right');
+    viewState.rightView = e.target.value;
+    ViewPreference.saveViewState(localStorage, { rightView: viewState.rightView });
+    syncViewControls();
+    rebuildAndRenderBoards({ rebuild: true });
+  });
+
+  dom.paneLeft.addEventListener('mousedown', () => setFocusedPane('left'));
+  dom.paneRight.addEventListener('mousedown', () => setFocusedPane('right'));
+
+  document.querySelectorAll('[data-pane-prev]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const pane = panes[btn.dataset.panePrev];
+      if (pane) renderPane(pane, pane.page - 1);
+    });
+  });
+
+  document.querySelectorAll('[data-pane-next]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const pane = panes[btn.dataset.paneNext];
+      if (pane) renderPane(pane, pane.page + 1);
+    });
+  });
+
+  // Modal listeners
+  document.querySelectorAll('[data-close-modal="trigger"]').forEach(el => {
+    el.addEventListener('click', closeTriggerModal);
+  });
+  document.querySelectorAll('[data-close-modal="summary"]').forEach(el => {
+    el.addEventListener('click', closeSummaryModal);
+  });
+  dom.triggerRefreshBtn.addEventListener('click', () => {
+    if (triggerModalCard) loadTriggerDiscovery(triggerModalCard, { refresh: true });
+  });
+  dom.triggerPreviewBtn.addEventListener('click', previewAiTriggerMapping);
+  dom.triggerSubmitBtn.addEventListener('click', submitTriggerBuild);
+  dom.summaryAckBtn.addEventListener('click', closeSummaryModal);
+
+  if (dom.activeRunsChip) {
+    dom.activeRunsChip.addEventListener('click', onActiveRunsChipClick);
+  }
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      if (dom.triggerModal.style.display !== 'none') closeTriggerModal();
+      else if (dom.summaryModal.style.display !== 'none') closeSummaryModal();
+    }
+  });
+
   // mousemove fires per pixel; coalesce into one call per animation frame
   document.addEventListener('mousemove', onUserActivity, { passive: true });
   document.addEventListener('keydown', onUserActivity);
@@ -68,6 +266,7 @@ async function init() {
   window.addEventListener('resize', onWindowResize);
   document.addEventListener('visibilitychange', onVisibilityChange);
 
+  applyViewModeUI();
   applyGridSize(settings.gridSize);
 
   updateDateDisplay();
@@ -100,7 +299,6 @@ function toggleTheme() {
     document.documentElement.setAttribute('data-theme', 'dark');
     localStorage.setItem('theme', 'dark');
   }
-  // Trend bars are painted with theme colours, so repaint them
   redrawAllCharts();
 }
 
@@ -108,6 +306,116 @@ function updateDateDisplay() {
   if (!dom.currentDate) return;
   const options = { year: 'numeric', month: '2-digit', day: '2-digit', weekday: 'short' };
   dom.currentDate.textContent = new Date(now()).toLocaleDateString('en-US', options);
+}
+
+/* ------------------------------------------------------------------ *
+ * View Perspective (Single / Dual Side-by-Side)
+ * ------------------------------------------------------------------ */
+function setFocusedPane(paneKey) {
+  focusedPane = paneKey === 'right' ? 'right' : 'left';
+  dom.paneLeft.classList.toggle('board-pane--active', focusedPane === 'left');
+  dom.paneRight.classList.toggle('board-pane--active', focusedPane === 'right');
+}
+
+function setViewMode(mode) {
+  if (!ViewPreference.VALID_MODES.includes(mode) || mode === viewState.mode) return;
+  viewState.mode = mode;
+  ViewPreference.saveViewState(localStorage, { mode });
+  applyViewModeUI();
+  syncViewControls();
+  rebuildAndRenderBoards({ rebuild: true });
+  startRotation();
+}
+
+function applyViewModeUI() {
+  const isDual = viewState.mode === 'dual';
+  dom.modeBtns.forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.mode === viewState.mode);
+  });
+  dom.dashboardMain.classList.toggle('dashboard--dual', isDual);
+  dom.grid.hidden = isDual;
+  dom.dualBoard.hidden = !isDual;
+  if (dom.singlePageIndicator) {
+    dom.singlePageIndicator.style.display = isDual ? 'none' : '';
+  }
+}
+
+function onViewTabClick(viewName) {
+  if (viewState.mode === 'single') {
+    viewState.activeView = viewName;
+    ViewPreference.saveViewState(localStorage, { activeView: viewName });
+    panes.single.page = 1;
+  } else {
+    if (focusedPane === 'right') {
+      viewState.rightView = viewName;
+      ViewPreference.saveViewState(localStorage, { rightView: viewName });
+      panes.right.page = 1;
+    } else {
+      viewState.leftView = viewName;
+      ViewPreference.saveViewState(localStorage, { leftView: viewName });
+      panes.left.page = 1;
+    }
+  }
+  syncViewControls();
+  rebuildAndRenderBoards({ rebuild: true });
+  startRotation();
+}
+
+function syncViewControls() {
+  // Update View Bar pills
+  if (dom.viewTabs) {
+    const fragment = document.createDocumentFragment();
+    availableViews.forEach(view => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'view-tab';
+      btn.dataset.view = view.name;
+
+      const isSingleActive = viewState.mode === 'single' && viewState.activeView === view.name;
+      const isLeft = viewState.mode === 'dual' && viewState.leftView === view.name;
+      const isRight = viewState.mode === 'dual' && viewState.rightView === view.name;
+
+      if (isSingleActive) btn.classList.add('active');
+      if (isLeft) btn.classList.add('view-tab--left');
+      if (isRight) btn.classList.add('view-tab--right');
+
+      const count = Array.isArray(view.jobNames) ? view.jobNames.length : 0;
+      const sideBadge = (isLeft && isRight)
+        ? '<span class="view-tab__side">L/R</span>'
+        : isLeft
+          ? '<span class="view-tab__side">L</span>'
+          : isRight
+            ? '<span class="view-tab__side">R</span>'
+            : '';
+
+      btn.innerHTML = `${sideBadge}<span>${escapeHtml(view.name)}</span><span class="view-tab__count">${count}</span>`;
+      btn.addEventListener('click', () => onViewTabClick(view.name));
+      fragment.appendChild(btn);
+    });
+    dom.viewTabs.replaceChildren(fragment);
+  }
+
+  // Update Left / Right pane selects
+  populatePaneSelect(dom.paneLeftSelect, viewState.leftView);
+  populatePaneSelect(dom.paneRightSelect, viewState.rightView);
+}
+
+function populatePaneSelect(selectEl, selectedValue) {
+  if (!selectEl) return;
+  const currentOptions = [...selectEl.options].map(o => o.value).join('|');
+  const nextOptions = availableViews.map(v => v.name).join('|');
+  if (currentOptions !== nextOptions) {
+    selectEl.innerHTML = '';
+    availableViews.forEach(v => {
+      const opt = document.createElement('option');
+      opt.value = v.name;
+      opt.textContent = v.name;
+      selectEl.appendChild(opt);
+    });
+  }
+  if (selectedValue && selectEl.value !== selectedValue) {
+    selectEl.value = selectedValue;
+  }
 }
 
 /* ------------------------------------------------------------------ *
@@ -138,19 +446,23 @@ function applyGridSize(size) {
   dom.gridBtns.forEach(btn => {
     btn.classList.toggle('active', btn.dataset.grid === size);
   });
-  dom.grid.className = `card-grid grid-${size}`;
-  renderPage(1, { rebuild: true });
-  // The page count just changed: 5x5 may have been a single page while 3x3 needs
-  // rotation (or vice versa), so re-evaluate rather than waiting for the next tick.
+  Object.values(panes).forEach(pane => {
+    if (pane.gridEl) pane.gridEl.className = `card-grid grid-${size}`;
+    pane.page = 1;
+  });
+  rebuildAndRenderBoards({ rebuild: true });
   if (dataInterval) startRotation();
 }
 
-function getPageSize() {
+function getPageSize(paneKey) {
+  if (viewState.mode === 'dual' && paneKey !== 'single') {
+    return DUAL_GRID_CAPACITY[settings.gridSize] || 8;
+  }
   return GridPreference.getGridCapacity(settings.gridSize);
 }
 
 /* ------------------------------------------------------------------ *
- * Data
+ * Data Fetching
  * ------------------------------------------------------------------ */
 async function fetchDashboardData() {
   try {
@@ -160,6 +472,7 @@ async function fetchDashboardData() {
 
     if (state.serverTime) clockOffset = state.serverTime - Date.now();
     lastPollAt = state.lastPollAt || null;
+
     let gridChanged = false;
     if (state.settings && state.settings.gridSize) {
       const nextGridSize = GridPreference.resolveGridSize(
@@ -173,8 +486,10 @@ async function fetchDashboardData() {
         dom.gridBtns.forEach(btn => {
           btn.classList.toggle('active', btn.dataset.grid === settings.gridSize);
         });
-        dom.grid.className = `card-grid grid-${settings.gridSize}`;
-        currentPage = 1;
+        Object.values(panes).forEach(pane => {
+          if (pane.gridEl) pane.gridEl.className = `card-grid grid-${settings.gridSize}`;
+          pane.page = 1;
+        });
       }
     }
     if (state.settings && state.settings.autoRotateInterval) {
@@ -183,19 +498,68 @@ async function fetchDashboardData() {
       if (changed) startRotation();
     }
 
-    const jobs = state.jobs || {};
-    const previousIds = allCards.map(c => c.id).join('|');
-    allCards = (state.cards || []).map(card => ({ ...card, ...(jobs[card.jobName] || {}) }));
+    configuredCards = Array.isArray(state.cards) ? state.cards : [];
+    jobsByName = state.jobs || {};
+    activeTriggers = Array.isArray(state.triggers) ? state.triggers : [];
 
-    computeLatestFinished();
-    // Card set changed (added/removed/reordered) -> the grid needs new nodes
-    const rebuild = gridChanged || previousIds !== allCards.map(c => c.id).join('|');
-    renderPage(currentPage, { rebuild });
+    availableViews = ViewPreference.normalizeViews(state.views, configuredCards);
+    viewState = ViewPreference.resolveViewState(viewState, availableViews);
+
+    syncViewControls();
+    rebuildAndRenderBoards({ rebuild: gridChanged });
     if (gridChanged) startRotation();
+
+    updateActiveRunsChip();
+    checkCompletedTriggers();
     updateFreshnessLabel();
   } catch (e) {
     console.error('Error fetching dashboard data', e);
     updateFreshnessLabel(e.message);
+  }
+}
+
+function rebuildAndRenderBoards({ rebuild = false } = {}) {
+  // Build full deduped card set for the global "Latest completed" highlight
+  const allJobSet = new Map();
+  availableViews.forEach(view => {
+    const viewCards = ViewPreference.buildCardsForView(view.name, availableViews, configuredCards, jobsByName);
+    viewCards.forEach(card => {
+      if (!allJobSet.has(card.jobName)) allJobSet.set(card.jobName, card);
+    });
+  });
+  allKnownCards = [...allJobSet.values()];
+  computeLatestFinished();
+
+  if (viewState.mode === 'single') {
+    const prevIds = panes.single.cards.map(c => c.id).join('|');
+    panes.single.cards = ViewPreference.buildCardsForView(
+      viewState.activeView,
+      availableViews,
+      configuredCards,
+      jobsByName
+    );
+    const idsChanged = prevIds !== panes.single.cards.map(c => c.id).join('|');
+    renderPane(panes.single, panes.single.page, { rebuild: rebuild || idsChanged });
+  } else {
+    const prevLeft = panes.left.cards.map(c => c.id).join('|');
+    panes.left.cards = ViewPreference.buildCardsForView(
+      viewState.leftView,
+      availableViews,
+      configuredCards,
+      jobsByName
+    );
+    const leftChanged = prevLeft !== panes.left.cards.map(c => c.id).join('|');
+    renderPane(panes.left, panes.left.page, { rebuild: rebuild || leftChanged });
+
+    const prevRight = panes.right.cards.map(c => c.id).join('|');
+    panes.right.cards = ViewPreference.buildCardsForView(
+      viewState.rightView,
+      availableViews,
+      configuredCards,
+      jobsByName
+    );
+    const rightChanged = prevRight !== panes.right.cards.map(c => c.id).join('|');
+    renderPane(panes.right, panes.right.page, { rebuild: rebuild || rightChanged });
   }
 }
 
@@ -218,9 +582,6 @@ function updateFreshnessLabel(errorMessage) {
 /* ------------------------------------------------------------------ *
  * "Most recently finished test" highlight
  * ------------------------------------------------------------------ */
-
-// Jenkins `timestamp` is the build START time, so the finish time is
-// timestamp + duration. A still-running build has no finish time yet.
 function getFinishedAt(card) {
   const b = card.lastCompleted;
   if (b && b.timestamp) return b.timestamp + (b.duration || 0);
@@ -233,7 +594,7 @@ function computeLatestFinished() {
   latestCardId = null;
   latestFinishedAt = null;
 
-  allCards.forEach(card => {
+  allKnownCards.forEach(card => {
     const finishedAt = getFinishedAt(card);
     if (finishedAt && (latestFinishedAt === null || finishedAt > latestFinishedAt)) {
       latestFinishedAt = finishedAt;
@@ -241,7 +602,6 @@ function computeLatestFinished() {
     }
   });
 
-  // Only highlight while it is still fresh
   if (latestFinishedAt === null || (now() - latestFinishedAt) > RECENT_HIGHLIGHT_MS) {
     latestCardId = null;
     latestFinishedAt = null;
@@ -253,15 +613,13 @@ function isHighlighted(card) {
   return latestCardId !== null && card.id === latestCardId;
 }
 
-// The highlighted card may sit on a page that is not currently shown, so mirror
-// it in the toolbar.
 function updateLatestChip() {
   if (!dom.latestChip) return;
   if (!latestCardId) {
     dom.latestChip.style.display = 'none';
     return;
   }
-  const card = allCards.find(c => c.id === latestCardId);
+  const card = allKnownCards.find(c => c.id === latestCardId);
   if (!card) {
     dom.latestChip.style.display = 'none';
     return;
@@ -276,59 +634,90 @@ function updateLatestChip() {
 /* ------------------------------------------------------------------ *
  * Rendering
  * ------------------------------------------------------------------ */
-function renderPage(pageNum, { rebuild = false } = {}) {
-  const pageSize = getPageSize();
-  const totalPages = Math.max(1, Math.ceil(allCards.length / pageSize));
+function getActiveTriggerForJob(jobName) {
+  return activeTriggers.find(
+    t => t.jobName === jobName && (t.state === 'QUEUED' || t.state === 'BUILDING')
+  ) || null;
+}
 
-  if (pageNum > totalPages || pageNum < 1) pageNum = 1;
-  const pageChanged = pageNum !== currentPage;
-  currentPage = pageNum;
+function getPaneViewName(paneKey) {
+  if (paneKey === 'left') return viewState.leftView;
+  if (paneKey === 'right') return viewState.rightView;
+  return viewState.activeView;
+}
 
-  dom.pageCurrent.textContent = currentPage;
-  dom.pageTotal.textContent = totalPages;
+function renderPane(pane, pageNum, { rebuild = false } = {}) {
+  const pageSize = getPageSize(pane.key);
+  const totalPages = Math.max(1, Math.ceil(pane.cards.length / pageSize));
 
-  const start = (currentPage - 1) * pageSize;
-  const pageCards = allCards.slice(start, start + pageSize);
+  if (pageNum > totalPages) pageNum = 1;
+  if (pageNum < 1) pageNum = totalPages;
+  const pageChanged = pageNum !== pane.page;
+  pane.page = pageNum;
+
+  if (pane.key === 'single') {
+    dom.pageCurrent.textContent = pane.page;
+    dom.pageTotal.textContent = totalPages;
+  } else if (pane.key === 'left') {
+    dom.paneLeftCount.textContent = pane.cards.length;
+    dom.paneLeftPage.textContent = `${pane.page} / ${totalPages}`;
+  } else if (pane.key === 'right') {
+    dom.paneRightCount.textContent = pane.cards.length;
+    dom.paneRightPage.textContent = `${pane.page} / ${totalPages}`;
+  }
+
+  const start = (pane.page - 1) * pageSize;
+  const pageCards = pane.cards.slice(start, start + pageSize);
   const wantIds = pageCards.map(c => c.id);
-  const haveIds = [...dom.grid.children].map(el => el.dataset.id);
+  const haveIds = [...pane.gridEl.children].map(el => el.dataset.id);
   const structureChanged = rebuild || pageChanged || wantIds.join('|') !== haveIds.join('|');
 
   if (structureChanged) {
-    // Drop nodes for cards that no longer exist at all
-    const liveIds = new Set(allCards.map(c => c.id));
-    [...cardNodes.keys()].forEach(id => { if (!liveIds.has(id)) cardNodes.delete(id); });
+    const liveIds = new Set(pane.cards.map(c => c.id));
+    [...pane.cardNodes.keys()].forEach(id => {
+      if (!liveIds.has(id)) pane.cardNodes.delete(id);
+    });
+
+    if (pageCards.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'board-empty';
+      empty.textContent = `No jobs found in "${getPaneViewName(pane.key)}"`;
+      pane.gridEl.replaceChildren(empty);
+      return;
+    }
 
     const fragment = document.createDocumentFragment();
     pageCards.forEach((card, index) => {
-      let node = cardNodes.get(card.id);
+      let node = pane.cardNodes.get(card.id);
       if (!node) {
-        node = createCardNode(card);
-        cardNodes.set(card.id, node);
+        node = createCardNode(card, pane.key);
+        pane.cardNodes.set(card.id, node);
       }
       node.el.style.animationDelay = `${Math.min(index, 12) * 0.04}s`;
       node.el.classList.remove('card--entering');
       fragment.appendChild(node.el);
     });
-    dom.grid.replaceChildren(fragment);
+    pane.gridEl.replaceChildren(fragment);
   }
 
-  // Content is refreshed in place either way - no flicker on a plain data refresh
-  pageCards.forEach(card => updateCardNode(cardNodes.get(card.id), card));
+  pageCards.forEach(card => updateCardNode(pane.cardNodes.get(card.id), card, pane.key));
 
   if (structureChanged) {
-    // One forced reflow for the whole grid, then re-arm the entry animation
-    void dom.grid.offsetWidth;
-    pageCards.forEach(card => cardNodes.get(card.id).el.classList.add('card--entering'));
+    void pane.gridEl.offsetWidth;
+    pageCards.forEach(card => {
+      const node = pane.cardNodes.get(card.id);
+      if (node) node.el.classList.add('card--entering');
+    });
   }
 
   const palette = readChartPalette();
   pageCards.forEach(card => {
-    const node = cardNodes.get(card.id);
-    drawTrendChart(node.canvas, TrendHistory.prepareTrendBuilds(card.builds), palette);
+    const node = pane.cardNodes.get(card.id);
+    if (node) drawTrendChart(node.canvas, TrendHistory.prepareTrendBuilds(card.builds), palette);
   });
 }
 
-function createCardNode(card) {
+function createCardNode(card, paneKey) {
   const el = document.createElement('div');
   el.className = 'card';
   el.dataset.id = card.id;
@@ -337,10 +726,14 @@ function createCardNode(card) {
     <div class="card__body">
       <div class="card__header">
         <span class="card__name"></span>
-        <span class="card__build-number"></span>
+        <div class="card__header-right">
+          <span class="card__build-number"></span>
+          <button type="button" class="card__trigger-btn" title="Discover image with AI &amp; run test">▶ Run</button>
+        </div>
       </div>
       <div class="card__status-row">
         <span class="card__status-label"></span>
+        <span class="card__trigger-badge" hidden></span>
         <span class="card__latest-badge">🆕 Just finished</span>
       </div>
       <div class="card__console" data-ref="console" hidden>
@@ -371,11 +764,15 @@ function createCardNode(card) {
     </div>
   `;
 
-  return {
+  const node = {
     el,
+    paneKey,
+    cardRef: card,
     canvas: el.querySelector('.trend-canvas'),
     name: el.querySelector('.card__name'),
     buildNumber: el.querySelector('.card__build-number'),
+    triggerBtn: el.querySelector('.card__trigger-btn'),
+    triggerBadge: el.querySelector('.card__trigger-badge'),
     statusLabel: el.querySelector('.card__status-label'),
     console: el.querySelector('[data-ref="console"]'),
     consoleText: el.querySelector('.card__console-text'),
@@ -385,10 +782,20 @@ function createCardNode(card) {
     duration: el.querySelector('[data-ref="duration"]'),
     node: el.querySelector('.card__node')
   };
+
+  node.triggerBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    openTriggerModal(node.cardRef, getPaneViewName(node.paneKey));
+  });
+
+  return node;
 }
 
-function updateCardNode(node, card) {
+function updateCardNode(node, card, paneKey) {
   if (!node) return;
+  node.cardRef = card;
+  node.paneKey = paneKey;
+
   const statusClass = getStatusClass(card);
   const isOffline = !!card.nodeOffline;
   const highlighted = isHighlighted(card);
@@ -406,6 +813,19 @@ function updateCardNode(node, card) {
 
   setText(node.buildNumber, card.lastBuild ? `#${card.lastBuild.number}` : '#-');
   setText(node.statusLabel, getStatusLabel(card));
+
+  const activeRun = getActiveTriggerForJob(card.jobName);
+  if (activeRun) {
+    node.triggerBadge.hidden = false;
+    setText(
+      node.triggerBadge,
+      activeRun.state === 'QUEUED'
+        ? '🤖 Queued'
+        : `🤖 Running #${activeRun.buildNumber || ''}`
+    );
+  } else {
+    node.triggerBadge.hidden = true;
+  }
 
   const consoleStatus = isBuildRunning(card) && card.consoleStatus;
   const consoleText = consoleStatus && consoleStatus.text ? consoleStatus.text : '';
@@ -442,13 +862,377 @@ function setText(el, value) {
   if (el.textContent !== value) el.textContent = value;
 }
 
-// While a build is running, lastBuild.duration is 0 - fall back to the last
-// finished build so the card does not flip to "N/A" mid-run.
 function getDisplayDuration(card) {
   if (card.lastBuild && !card.lastBuild.building && card.lastBuild.duration) {
     return card.lastBuild.duration;
   }
   return card.lastDuration || (card.lastCompleted && card.lastCompleted.duration) || null;
+}
+
+/* ------------------------------------------------------------------ *
+ * AI Image Discovery & Test Trigger Modal
+ * ------------------------------------------------------------------ */
+function openTriggerModal(card, viewName) {
+  triggerModalCard = {
+    jobName: card.jobName,
+    alias: card.alias || card.jobName,
+    viewName: viewName || ''
+  };
+  triggerDiscoveryData = null;
+  selectedImageCandidate = null;
+
+  stopRotation();
+  dom.triggerModalTitle.textContent = `Run Test — ${triggerModalCard.alias}`;
+  dom.triggerModalSubtitle.textContent = `Jenkins Job: ${triggerModalCard.jobName}${triggerModalCard.viewName ? ` (${triggerModalCard.viewName})` : ''}`;
+  dom.triggerModal.style.display = 'flex';
+  dom.triggerSubmitBtn.disabled = true;
+  dom.triggerSubmitBtn.textContent = '▶ Run Full Test Suite';
+  dom.triggerSelectedSummary.textContent = 'Scanning available images...';
+
+  loadTriggerDiscovery(triggerModalCard, { refresh: false });
+}
+
+function closeTriggerModal() {
+  dom.triggerModal.style.display = 'none';
+  triggerModalCard = null;
+  triggerDiscoveryData = null;
+  selectedImageCandidate = null;
+  startRotation();
+}
+
+async function loadTriggerDiscovery(cardInfo, { refresh = false } = {}) {
+  dom.triggerLoading.style.display = 'flex';
+  dom.triggerLoadingText.textContent = refresh
+    ? 'Re-scanning SSH image server and querying AI model...'
+    : 'Connecting via SSH to scan image server and querying AI model...';
+  dom.triggerError.style.display = 'none';
+  dom.triggerResults.style.display = 'none';
+  dom.triggerRefreshBtn.disabled = true;
+  dom.triggerSubmitBtn.disabled = true;
+
+  try {
+    const res = await fetch('/api/ai/discover-images', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jobName: cardInfo.jobName,
+        alias: cardInfo.alias,
+        viewName: cardInfo.viewName,
+        refresh
+      })
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      throw new Error(data.error || `HTTP ${res.status}`);
+    }
+
+    triggerDiscoveryData = data;
+    renderTriggerDiscovery(data);
+  } catch (err) {
+    dom.triggerError.textContent = `Failed to discover images: ${err.message}`;
+    dom.triggerError.style.display = 'block';
+    dom.triggerSelectedSummary.textContent = 'Discovery failed';
+  } finally {
+    dom.triggerLoading.style.display = 'none';
+    dom.triggerRefreshBtn.disabled = false;
+  }
+}
+
+function renderTriggerDiscovery(data) {
+  dom.triggerResults.style.display = 'block';
+
+  // Busy warning
+  if (data.jenkinsJob && (data.jenkinsJob.building || data.jenkinsJob.inQueue)) {
+    dom.triggerBusyWarning.textContent = data.jenkinsJob.building
+      ? `Note: Build #${data.jenkinsJob.lastBuildNumber || ''} is currently running on Jenkins. Triggering now will place the new test in the Jenkins build queue.`
+      : 'Note: This job already has a build queued on Jenkins.';
+    dom.triggerBusyWarning.style.display = 'block';
+  } else {
+    dom.triggerBusyWarning.style.display = 'none';
+  }
+
+  // Latest recommendation box
+  const latest = data.latestRecommendation;
+  if (latest) {
+    dom.triggerLatestBox.style.display = 'block';
+    dom.triggerAiModel.textContent = data.usedAi
+      ? `AI: ${data.model || 'LLM'}`
+      : 'SSH Auto-Match';
+    dom.triggerLatestTitle.textContent = `${latest.osJobDir}  •  Build #${latest.buildId}  (Kernel ${latest.kernel})`;
+    dom.triggerLatestMeta.textContent = `${latest.imageFile} (${formatBytes(latest.sizeBytes)}) • ${latest.modifiedAt ? new Date(latest.modifiedAt).toLocaleString('en-US') : 'Unknown date'}`;
+    dom.triggerLatestReason.textContent = latest.reason || '';
+  } else {
+    dom.triggerLatestBox.style.display = 'none';
+  }
+
+  // Kernels list (up to 3 versions per kernel)
+  const kernels = Array.isArray(data.kernels) ? data.kernels : [];
+  dom.triggerKernels.innerHTML = '';
+
+  if (!kernels.length) {
+    dom.triggerKernels.innerHTML = '<div class="modal-alert modal-alert--warning">No matching software images were found on the SSH image server for this board. Verify the SSH settings and board job name.</div>';
+    dom.triggerParamsSection.style.display = 'none';
+    dom.triggerSubmitBtn.disabled = true;
+    dom.triggerSelectedSummary.textContent = 'No matching image found';
+    return;
+  }
+
+  const defaultCandidateId = latest ? latest.candidateId : (kernels[0].versions[0] && kernels[0].versions[0].candidateId);
+
+  kernels.forEach(group => {
+    const groupEl = document.createElement('div');
+    groupEl.className = 'kernel-group';
+
+    const header = document.createElement('div');
+    header.className = 'kernel-group__header';
+    header.innerHTML = `
+      <span class="kernel-group__badge">Kernel ${escapeHtml(group.kernel)}</span>
+      <span class="kernel-group__job">${escapeHtml(group.osJobDir || '')}</span>
+      <span class="kernel-group__count">${group.versions.length} version${group.versions.length === 1 ? '' : 's'}</span>
+    `;
+    groupEl.appendChild(header);
+
+    const listEl = document.createElement('div');
+    listEl.className = 'version-list';
+
+    group.versions.forEach((ver, idx) => {
+      const optionEl = document.createElement('label');
+      optionEl.className = 'version-option';
+      optionEl.dataset.candidateId = ver.candidateId;
+      const isLatestMatch = latest && latest.candidateId === ver.candidateId;
+      const isChecked = ver.candidateId === defaultCandidateId;
+
+      optionEl.innerHTML = `
+        <input type="radio" name="selected-image" value="${escapeHtml(ver.candidateId)}" ${isChecked ? 'checked' : ''}>
+        <div class="version-option__body">
+          <div class="version-option__top">
+            <strong>Build #${escapeHtml(ver.buildId)}</strong>
+            ${idx === 0 ? '<span class="version-tag version-tag--newest">Newest in kernel</span>' : ''}
+            ${isLatestMatch ? '<span class="version-tag version-tag--recommended">⭐ Recommended</span>' : ''}
+            <span class="version-option__date">${escapeHtml(ver.modifiedAt ? new Date(ver.modifiedAt).toLocaleString('en-US') : '')}</span>
+          </div>
+          <div class="version-option__file">${escapeHtml(ver.imageFile)} <span class="version-option__size">(${escapeHtml(formatBytes(ver.sizeBytes))})</span></div>
+          <div class="version-option__path" title="${escapeHtml(ver.jenkinsWebPath)}">${escapeHtml(ver.jenkinsWebPath)}</div>
+        </div>
+      `;
+
+      const radio = optionEl.querySelector('input[type="radio"]');
+      radio.addEventListener('change', () => selectImageVersion(ver));
+      if (isChecked) {
+        optionEl.classList.add('version-option--selected');
+      }
+      listEl.appendChild(optionEl);
+    });
+
+    groupEl.appendChild(listEl);
+    dom.triggerKernels.appendChild(groupEl);
+  });
+
+  // Parameters preview section
+  const paramDefs = (data.jenkinsJob && data.jenkinsJob.parameterDefinitions) || [];
+  dom.triggerParamsSection.style.display = 'block';
+  dom.triggerParamsBody.innerHTML = paramDefs.length
+    ? `<p class="trigger-params-hint">Target Jenkins job defines ${paramDefs.length} parameter${paramDefs.length === 1 ? '' : 's'} (${escapeHtml(paramDefs.map(p => p.name).join(', '))}). Click "Inspect AI Mapping" or trigger directly to let AI populate them automatically.</p>`
+    : '<p class="trigger-params-hint">Target Jenkins job has no configurable parameters; triggering will launch a standard build.</p>';
+
+  // Select default candidate
+  const initialCandidate = kernels
+    .flatMap(k => k.versions)
+    .find(v => v.candidateId === defaultCandidateId) || kernels[0].versions[0];
+  if (initialCandidate) {
+    selectImageVersion(initialCandidate);
+  }
+}
+
+function selectImageVersion(version) {
+  selectedImageCandidate = version;
+  dom.triggerKernels.querySelectorAll('.version-option').forEach(el => {
+    el.classList.toggle('version-option--selected', el.dataset.candidateId === version.candidateId);
+  });
+  dom.triggerSelectedSummary.textContent = `Selected: Kernel ${version.kernel} • Build #${version.buildId} (${version.osJobDir})`;
+  dom.triggerSubmitBtn.disabled = false;
+}
+
+async function previewAiTriggerMapping() {
+  if (!triggerModalCard || !selectedImageCandidate) return;
+  dom.triggerPreviewBtn.disabled = true;
+  dom.triggerPreviewBtn.textContent = 'Analyzing...';
+  dom.triggerParamsBody.innerHTML = '<p class="trigger-params-hint">Asking AI to map selected image onto Jenkins parameters...</p>';
+
+  try {
+    const res = await fetch('/api/ai/preview-trigger', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jobName: triggerModalCard.jobName,
+        selectedImage: selectedImageCandidate
+      })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+
+    const entries = Object.entries(data.mappedParameters || {});
+    if (!entries.length) {
+      dom.triggerParamsBody.innerHTML = `<p class="trigger-params-hint">${escapeHtml(data.reasoning || 'No build parameters will be passed.')}</p>`;
+    } else {
+      const rows = entries.map(([k, v]) =>
+        `<div class="param-preview-row"><code>${escapeHtml(k)}</code><span>${escapeHtml(v)}</span></div>`
+      ).join('');
+      dom.triggerParamsBody.innerHTML = `
+        <p class="trigger-params-reason">${escapeHtml(data.reasoning || '')}</p>
+        <div class="param-preview-list">${rows}</div>
+      `;
+    }
+  } catch (err) {
+    dom.triggerParamsBody.innerHTML = `<p class="modal-alert modal-alert--error">Preview failed: ${escapeHtml(err.message)}</p>`;
+  } finally {
+    dom.triggerPreviewBtn.disabled = false;
+    dom.triggerPreviewBtn.textContent = 'Inspect AI Mapping';
+  }
+}
+
+async function submitTriggerBuild() {
+  if (!triggerModalCard || !selectedImageCandidate) return;
+
+  dom.triggerSubmitBtn.disabled = true;
+  dom.triggerSubmitBtn.textContent = '⏳ Triggering via AI...';
+  dom.triggerError.style.display = 'none';
+
+  try {
+    const res = await fetch('/api/ai/trigger-build', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jobName: triggerModalCard.jobName,
+        alias: triggerModalCard.alias,
+        selectedImage: selectedImageCandidate
+      })
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      throw new Error(data.error || `HTTP ${res.status}`);
+    }
+
+    const alias = triggerModalCard.alias;
+    const buildId = selectedImageCandidate.buildId;
+    const kernel = selectedImageCandidate.kernel;
+    closeTriggerModal();
+    showToast(`Triggered "${alias}" with Kernel ${kernel} Build #${buildId}. Tracking until completion...`, 'success');
+    await fetchDashboardData();
+  } catch (err) {
+    dom.triggerError.textContent = `Trigger failed: ${err.message}`;
+    dom.triggerError.style.display = 'block';
+    dom.triggerSubmitBtn.disabled = false;
+    dom.triggerSubmitBtn.textContent = '▶ Run Full Test Suite';
+  }
+}
+
+/* ------------------------------------------------------------------ *
+ * Active Runs Chip & Completion Summary Popup
+ * ------------------------------------------------------------------ */
+function updateActiveRunsChip() {
+  if (!dom.activeRunsChip) return;
+  const running = activeTriggers.filter(t => t.state === 'QUEUED' || t.state === 'BUILDING');
+  const completed = activeTriggers.filter(t => t.state === 'COMPLETED');
+
+  if (running.length > 0) {
+    dom.activeRunsChip.style.display = 'inline-flex';
+    dom.activeRunsChip.className = 'runs-chip runs-chip--active';
+    dom.activeRunsChip.textContent = `🤖 ${running.length} AI test run${running.length === 1 ? '' : 's'} active`;
+    dom.activeRunsChip.title = running.map(r => `${r.alias}: ${r.state}${r.buildNumber ? ' #' + r.buildNumber : ''}`).join('\n');
+  } else if (completed.length > 0) {
+    dom.activeRunsChip.style.display = 'inline-flex';
+    dom.activeRunsChip.className = 'runs-chip';
+    dom.activeRunsChip.textContent = `📋 Last AI summary (${completed[0].alias})`;
+    dom.activeRunsChip.title = 'Click to view the latest test run summary';
+  } else {
+    dom.activeRunsChip.style.display = 'none';
+  }
+}
+
+function onActiveRunsChipClick() {
+  const latestCompleted = activeTriggers.find(t => t.state === 'COMPLETED');
+  if (latestCompleted) {
+    openSummaryModal(latestCompleted);
+  } else {
+    const running = activeTriggers.filter(t => t.state === 'QUEUED' || t.state === 'BUILDING');
+    if (running.length) {
+      showToast(`In progress: ${running.map(r => `${r.alias} (${r.state})`).join(', ')}`, 'success');
+    }
+  }
+}
+
+function checkCompletedTriggers() {
+  if (dom.summaryModal.style.display !== 'none') return;
+  const nextCompleted = activeTriggers.find(
+    t => t.state === 'COMPLETED' && !t.acknowledged && !dismissedTriggerIds.has(t.id)
+  );
+  if (nextCompleted) {
+    openSummaryModal(nextCompleted);
+  }
+}
+
+function openSummaryModal(triggerRecord) {
+  activeSummaryTriggerId = triggerRecord.id;
+  stopRotation();
+
+  const summary = triggerRecord.summary || {};
+  const result = String(summary.result || 'COMPLETED').toUpperCase();
+  const img = triggerRecord.selectedImage || {};
+
+  dom.summaryModalTitle.textContent = `Test Summary — ${triggerRecord.alias || triggerRecord.jobName}`;
+  dom.summaryModalSubtitle.textContent = `${triggerRecord.jobName}${triggerRecord.buildNumber ? ` • Build #${triggerRecord.buildNumber}` : ''}`;
+
+  dom.summaryResultBadge.textContent = result;
+  dom.summaryResultBadge.dataset.result = result.toLowerCase();
+
+  const metaParts = [];
+  if (img.osJobDir) metaParts.push(`Image: ${img.osJobDir} #${img.buildId || ''}`);
+  if (img.kernel) metaParts.push(`Kernel: ${img.kernel}`);
+  if (summary.duration) metaParts.push(`Duration: ${formatDuration(summary.duration)}`);
+  dom.summaryMeta.textContent = metaParts.join('  •  ');
+
+  dom.summaryTotal.textContent = summary.total != null ? summary.total : 0;
+  dom.summaryPassed.textContent = summary.passed != null ? summary.passed : 0;
+  dom.summaryFailed.textContent = summary.failed != null ? summary.failed : 0;
+  dom.summarySkipped.textContent = summary.skipped != null ? summary.skipped : 0;
+
+  const failedCases = Array.isArray(summary.failedCases) ? summary.failedCases : [];
+  if (failedCases.length > 0) {
+    dom.summaryFailedSection.style.display = 'block';
+    dom.summaryFailedList.innerHTML = failedCases
+      .map(name => `<li>${escapeHtml(name)}</li>`)
+      .join('');
+  } else {
+    dom.summaryFailedSection.style.display = 'none';
+    dom.summaryFailedList.innerHTML = '';
+  }
+
+  const buildUrl = summary.buildUrl || triggerRecord.buildUrl;
+  if (buildUrl) {
+    dom.summaryJenkinsLink.href = buildUrl;
+    dom.summaryJenkinsLink.style.display = 'inline-flex';
+  } else {
+    dom.summaryJenkinsLink.style.display = 'none';
+  }
+
+  dom.summaryModal.style.display = 'flex';
+}
+
+async function closeSummaryModal() {
+  const idToAck = activeSummaryTriggerId;
+  activeSummaryTriggerId = null;
+  dom.summaryModal.style.display = 'none';
+
+  if (idToAck) {
+    dismissedTriggerIds.add(idToAck);
+    fetch(`/api/triggers/${encodeURIComponent(idToAck)}/ack`, { method: 'POST' }).catch(() => {});
+  }
+
+  checkCompletedTriggers();
+  if (!isAnyModalOpen()) {
+    startRotation();
+  }
 }
 
 /* ------------------------------------------------------------------ *
@@ -458,10 +1242,10 @@ function getStatusClass(card) {
   const color = card.status || '';
   if (card.lastBuild && card.lastBuild.building) return 'building';
   if (!color) return 'not-built';
-  if (color.endsWith('_anime')) return 'building';   // must be checked before the base colour
+  if (color.endsWith('_anime')) return 'building';
   if (color.startsWith('blue')) return 'success';
   if (color.startsWith('red')) return 'failure';
-  if (color.startsWith('yellow')) return 'unstable'; // yellow = unstable in Jenkins, not running
+  if (color.startsWith('yellow')) return 'unstable';
   if (color === 'aborted') return 'aborted';
   if (color === 'disabled') return 'disabled';
   return 'not-built';
@@ -501,12 +1285,24 @@ function formatRelativeTime(timestamp) {
   return `${days} day${days === 1 ? '' : 's'} ago`;
 }
 
+function formatBytes(bytes) {
+  const num = Number(bytes);
+  if (!Number.isFinite(num) || num <= 0) return 'size unknown';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let val = num;
+  let idx = 0;
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024;
+    idx += 1;
+  }
+  return `${val.toFixed(val >= 10 || idx === 0 ? 0 : 1)} ${units[idx]}`;
+}
+
 /* ------------------------------------------------------------------ *
  * Trend chart
  * ------------------------------------------------------------------ */
 let chartPalette = null;
 
-// getComputedStyle is expensive; read the theme colours once per render pass
 function readChartPalette() {
   if (chartPalette) return chartPalette;
   const styles = getComputedStyle(document.documentElement);
@@ -536,8 +1332,6 @@ function drawTrendChart(canvas, builds, palette) {
   const cssHeight = canvas.clientHeight;
   if (!cssWidth || !cssHeight) return;
 
-  // Match the backing store to the device pixel ratio, otherwise the chart is
-  // blurry on the HiDPI panels these boards are usually shown on.
   const dpr = window.devicePixelRatio || 1;
   const targetW = Math.round(cssWidth * dpr);
   const targetH = Math.round(cssHeight * dpr);
@@ -556,8 +1350,6 @@ function drawTrendChart(canvas, builds, palette) {
   const maxDuration = Math.max(...builds.map(b => b.duration || 0), 1);
   const slotWidth = cssWidth / slots;
   const barWidth = Math.max(2, slotWidth - 3);
-  // Right-align: with fewer than 10 builds the empty slots belong on the left so
-  // the newest build always sits at the right edge.
   const offset = Math.max(0, slots - builds.length);
 
   builds.forEach((build, i) => {
@@ -567,20 +1359,23 @@ function drawTrendChart(canvas, builds, palette) {
     const y = cssHeight - barHeight;
 
     ctx.fillStyle = colors[build.result] || colors.OTHER;
-    ctx.globalAlpha = build.result ? 1 : 0.45;  // running build
+    ctx.globalAlpha = build.result ? 1 : 0.45;
     ctx.fillRect(x, y, barWidth, barHeight);
   });
   ctx.globalAlpha = 1;
 }
 
 function redrawAllCharts() {
-  chartPalette = null;   // theme may have changed
+  chartPalette = null;
   const palette = readChartPalette();
-  const pageSize = getPageSize();
-  const start = (currentPage - 1) * pageSize;
-  allCards.slice(start, start + pageSize).forEach(card => {
-    const node = cardNodes.get(card.id);
-    if (node) drawTrendChart(node.canvas, TrendHistory.prepareTrendBuilds(card.builds), palette);
+  const activePanes = viewState.mode === 'single' ? [panes.single] : [panes.left, panes.right];
+  activePanes.forEach(pane => {
+    const pageSize = getPageSize(pane.key);
+    const start = (pane.page - 1) * pageSize;
+    pane.cards.slice(start, start + pageSize).forEach(card => {
+      const node = pane.cardNodes.get(card.id);
+      if (node) drawTrendChart(node.canvas, TrendHistory.prepareTrendBuilds(card.builds), palette);
+    });
   });
 }
 
@@ -589,12 +1384,22 @@ function redrawAllCharts() {
  * ------------------------------------------------------------------ */
 function startRotation() {
   stopRotation();
-  const totalPages = Math.ceil(allCards.length / getPageSize());
-  if (totalPages <= 1) return;   // nothing to rotate through - don't churn the DOM
+  if (isAnyModalOpen()) return;
+
+  const activePanes = viewState.mode === 'single' ? [panes.single] : [panes.left, panes.right];
+  const needsRotation = activePanes.some(
+    pane => Math.ceil(pane.cards.length / getPageSize(pane.key)) > 1
+  );
+  if (!needsRotation) return;
 
   const intervalMs = Math.max(5, settings.autoRotateInterval || DEFAULT_ROTATE_SEC) * 1000;
   pageInterval = setInterval(() => {
-    renderPage(currentPage + 1);
+    if (isAnyModalOpen()) return;
+    activePanes.forEach(pane => {
+      if (Math.ceil(pane.cards.length / getPageSize(pane.key)) > 1) {
+        renderPane(pane, pane.page + 1);
+      }
+    });
   }, intervalMs);
 }
 
@@ -620,22 +1425,23 @@ function onWindowResize() {
   resizeTimeout = setTimeout(redrawAllCharts, 200);
 }
 
-// A hidden tab throttles timers; refresh immediately when it comes back
 function onVisibilityChange() {
   if (document.visibilityState === 'visible') {
     fetchDashboardData();
   }
 }
 
-// Keeps relative times and the 8-hour highlight accurate between data refreshes
 function tick() {
   updateDateDisplay();
   if (document.visibilityState !== 'visible') return;
   computeLatestFinished();
-  const pageSize = getPageSize();
-  const start = (currentPage - 1) * pageSize;
-  allCards.slice(start, start + pageSize).forEach(card => {
-    updateCardNode(cardNodes.get(card.id), card);
+  const activePanes = viewState.mode === 'single' ? [panes.single] : [panes.left, panes.right];
+  activePanes.forEach(pane => {
+    const pageSize = getPageSize(pane.key);
+    const start = (pane.page - 1) * pageSize;
+    pane.cards.slice(start, start + pageSize).forEach(card => {
+      updateCardNode(pane.cardNodes.get(card.id), card, pane.key);
+    });
   });
   updateFreshnessLabel();
 }

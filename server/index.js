@@ -3,6 +3,7 @@ const path = require('path');
 const store = require('./store');
 const jenkins = require('./jenkins');
 const scheduler = require('./scheduler');
+const triggerTracker = require('./trigger-tracker');
 const createRoutes = require('./routes');
 
 const app = express();
@@ -16,8 +17,11 @@ app.use(express.static(path.join(__dirname, '..', 'public'), {
   etag: true
 }));
 
+// Bind trigger tracker to Jenkins polling dependencies
+triggerTracker.bind({ store, jenkins, scheduler });
+
 // Mount API routes
-const apiRouter = createRoutes(store, jenkins, scheduler);
+const apiRouter = createRoutes(store, jenkins, scheduler, { triggerTracker });
 app.use('/api', apiRouter);
 
 // Any error escaping a route returns JSON instead of Express' HTML error page
@@ -43,6 +47,7 @@ const server = app.listen(PORT, () => {
   process.on(signal, () => {
     console.log(`Received ${signal}, shutting down...`);
     scheduler.stopPolling();
+    triggerTracker.stop();
     server.close(() => process.exit(0));
   });
 });

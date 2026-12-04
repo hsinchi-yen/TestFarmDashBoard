@@ -1,6 +1,12 @@
 const express = require('express');
+const defaultAiClient = require('./ai-client');
+const defaultImageDiscovery = require('./image-discovery');
+const defaultTriggerTracker = require('./trigger-tracker');
 
-module.exports = function(store, jenkins, scheduler) {
+module.exports = function(store, jenkins, scheduler, deps = {}) {
+  const aiClient = deps.aiClient || defaultAiClient;
+  const imageDiscovery = deps.imageDiscovery || defaultImageDiscovery;
+  const triggerTracker = deps.triggerTracker || defaultTriggerTracker;
   const router = express.Router();
 
   router.post('/jenkins/test', async (req, res) => {
@@ -71,11 +77,248 @@ module.exports = function(store, jenkins, scheduler) {
   router.get('/dashboard/state', (req, res) => {
     res.json({
       cards: store.getCards(),
+      views: typeof scheduler.getCachedViews === 'function' ? scheduler.getCachedViews() : [],
       jobs: scheduler.getCachedData(),
+      triggers: triggerTracker ? triggerTracker.getTriggers() : [],
       settings: store.getSettings(),
       lastPollAt: scheduler.getLastPollAt(),
       serverTime: Date.now()
     });
+  });
+
+  // Integration settings (AI vLLM + Image Build Server SSH) — secrets masked
+  router.get('/integrations/config', (req, res) => {
+    const ai = store.getAiConfig();
+    const imageServer = store.getImageServerConfig();
+    res.json({
+      ai: {
+        baseUrl: ai.baseUrl,
+        model: ai.model,
+        apiToken: '',
+        hasApiToken: !!ai.apiToken
+      },
+      imageServer: {
+        host: imageServer.host,
+        port: imageServer.port,
+        username: imageServer.username,
+        password: '',
+        hasPassword: !!imageServer.password,
+        remoteBasePath: imageServer.remoteBasePath
+      }
+    });
+  });
+
+  router.post('/integrations/ai/test', async (req, res) => {
+    try {
+      const existing = store.getAiConfig();
+      const { baseUrl, apiToken, model } = req.body || {};
+      const result = await aiClient.testAiConnection({
+        baseUrl: baseUrl !== undefined ? baseUrl : existing.baseUrl,
+        apiToken: apiToken ? apiToken : existing.apiToken,
+        model: model || existing.model
+      });
+      res.json(result);
+    } catch (err) {
+      console.error('AI test connection error:', err);
+      res.json({ success: false, models: [], message: err.message });
+    }
+  });
+
+  router.post('/integrations/ai/save', (req, res) => {
+    try {
+      const existing = store.getAiConfig();
+      const { baseUrl, apiToken, model } = req.body || {};
+      store.saveAiConfig({
+        baseUrl: baseUrl !== undefined ? baseUrl : existing.baseUrl,
+        apiToken: apiToken ? apiToken : existing.apiToken,
+        model: model !== undefined ? model : existing.model
+      });
+      imageDiscovery.clearDiscoveryCache();
+      res.json({ success: true });
+    } catch (err) {
+      console.error('Save AI config error:', err);
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  router.post('/integrations/ssh/test', async (req, res) => {
+    try {
+      const existing = store.getImageServerConfig();
+      const { host, port, username, password, remoteBasePath } = req.body || {};
+      const result = await imageDiscovery.testSshConnection({
+        host: host !== undefined ? host : existing.host,
+        port: port !== undefined ? port : existing.port,
+        username: username !== undefined ? username : existing.username,
+        password: password ? password : existing.password,
+        remoteBasePath: remoteBasePath !== undefined ? remoteBasePath : existing.remoteBasePath
+      });
+      res.json(result);
+    } catch (err) {
+      console.error('SSH test connection error:', err);
+      res.json({ success: false, message: err.message });
+    }
+  });
+
+  router.post('/integrations/ssh/save', (req, res) => {
+    try {
+      const existing = store.getImageServerConfig();
+      const { host, port, username, password, remoteBasePath } = req.body || {};
+      store.saveImageServerConfig({
+        host: host !== undefined ? host : existing.host,
+        port: port !== undefined ? port : existing.port,
+        username: username !== undefined ? username : existing.username,
+        password: password ? password : existing.password,
+        remoteBasePath: remoteBasePath !== undefined ? remoteBasePath : existing.remoteBasePath
+      });
+      imageDiscovery.clearDiscoveryCache();
+      res.json({ success: true });
+    } catch (err) {
+      console.error('Save SSH config error:', err);
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  // AI-powered SSH image discovery for a dashboard card
+  router.post('/ai/discover-images', async (req, res) => {
+    try {
+      const jobName = typeof req.body.jobName === 'string' ? req.body.jobName.trim() : '';
+      if (!jobName) {
+        return res.status(400).json({ error: 'jobName is required' });
+      }
+      const alias = typeof req.body.alias === 'string' ? req.body.alias.trim() : jobName;
+      const viewName = typeof req.body.viewName === 'string' ? req.body.viewName.trim() : '';
+      const refresh = !!req.body.refresh;
+
+      const imageServerConfig = store.getImageServerConfig();
+      const aiConfig = store.getAiConfig();
+      const jenkinsConfig = store.getJenkinsConfig();
+
+      const [discovery, jobMeta] = await Promise.all([
+        imageDiscovery.discoverImagesForCard(
+          imageServerConfig,
+          aiConfig,
+          { jobName, alias, viewName },
+          { refresh }
+        ),
+        jenkinsConfig.url
+          ? jenkins.fetchJobParameters(jenkinsConfig, jobName).catch(err => ({
+              error: err.message,
+              parameterDefinitions: []
+            }))
+          : Promise.resolve({ parameterDefinitions: [] })
+      ]);
+
+      res.json({
+        ...discovery,
+        jenkinsJob: jobMeta
+      });
+    } catch (err) {
+      console.error('AI image discovery error:', err);
+      res.status(502).json({ error: err.message || 'Image discovery failed' });
+    }
+  });
+
+  // Preview LLM-mapped Jenkins parameters for a selected image
+  router.post('/ai/preview-trigger', async (req, res) => {
+    try {
+      const jobName = typeof req.body.jobName === 'string' ? req.body.jobName.trim() : '';
+      const selectedImage = req.body.selectedImage;
+      if (!jobName || !selectedImage) {
+        return res.status(400).json({ error: 'jobName and selectedImage are required' });
+      }
+      const jenkinsConfig = store.getJenkinsConfig();
+      if (!jenkinsConfig.url) {
+        return res.status(400).json({ error: 'Jenkins URL is not configured' });
+      }
+
+      const jobMeta = await jenkins.fetchJobParameters(jenkinsConfig, jobName);
+      const plan = await aiClient.planJenkinsTriggerParameters(
+        store.getAiConfig(),
+        jobName,
+        jobMeta.parameterDefinitions,
+        selectedImage
+      );
+
+      res.json({
+        jobName,
+        parameterDefinitions: jobMeta.parameterDefinitions,
+        mappedParameters: plan.parameters,
+        reasoning: plan.reasoning,
+        usedAi: plan.usedAi
+      });
+    } catch (err) {
+      console.error('AI trigger preview error:', err);
+      res.status(502).json({ error: err.message || 'Failed to plan Jenkins trigger' });
+    }
+  });
+
+  // Trigger Jenkins build with LLM-mapped parameters & start tracking until completion
+  router.post('/ai/trigger-build', async (req, res) => {
+    try {
+      const jobName = typeof req.body.jobName === 'string' ? req.body.jobName.trim() : '';
+      const alias = typeof req.body.alias === 'string' ? req.body.alias.trim() : jobName;
+      const selectedImage = req.body.selectedImage;
+      const parameterOverrides = req.body.parameterOverrides;
+
+      if (!jobName || !selectedImage) {
+        return res.status(400).json({ error: 'jobName and selectedImage are required' });
+      }
+      const jenkinsConfig = store.getJenkinsConfig();
+      if (!jenkinsConfig.url) {
+        return res.status(400).json({ error: 'Jenkins URL is not configured' });
+      }
+
+      const jobMeta = await jenkins.fetchJobParameters(jenkinsConfig, jobName);
+      const plan = await aiClient.planJenkinsTriggerParameters(
+        store.getAiConfig(),
+        jobName,
+        jobMeta.parameterDefinitions,
+        selectedImage
+      );
+
+      let finalParams = { ...plan.parameters };
+      if (parameterOverrides && typeof parameterOverrides === 'object') {
+        const sanitizedOverrides = aiClient.sanitizeMappedParameters(
+          parameterOverrides,
+          jobMeta.parameterDefinitions
+        );
+        finalParams = { ...finalParams, ...sanitizedOverrides };
+      }
+
+      const triggerResult = await jenkins.triggerJobBuild(jenkinsConfig, jobName, finalParams);
+      const tracked = triggerTracker.registerTrigger({
+        jobName,
+        alias,
+        selectedImage,
+        mappedParameters: finalParams,
+        queueId: triggerResult.queueId,
+        queueUrl: triggerResult.queueUrl,
+        aiReasoning: plan.reasoning
+      });
+
+      res.json({
+        success: true,
+        trigger: tracked,
+        mappedParameters: finalParams,
+        reasoning: plan.reasoning,
+        usedAi: plan.usedAi
+      });
+    } catch (err) {
+      console.error('AI trigger build error:', err);
+      res.status(502).json({ error: err.message || 'Failed to trigger Jenkins build' });
+    }
+  });
+
+  router.get('/triggers', (req, res) => {
+    res.json(triggerTracker.getTriggers());
+  });
+
+  router.post('/triggers/:id/ack', (req, res) => {
+    const updated = triggerTracker.acknowledgeTrigger(req.params.id);
+    if (!updated) {
+      return res.status(404).json({ error: 'Trigger record not found' });
+    }
+    res.json({ success: true, trigger: updated });
   });
 
   router.post('/cards', async (req, res) => {
