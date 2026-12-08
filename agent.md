@@ -40,13 +40,14 @@ This document provides guidance for AI agents working on this project.
 4. Settings: grid size selection
 
 ### Dashboard Page (index.html)
-1. Read-only display — no editing capability
-2. Card shows: status color block, alias/job name, last success, last failure,
+1. Supports Single View and Dual View (side-by-side Jenkins Views), persisted in `localStorage`
+2. Card shows: status color block, alias/job name, `▶ Run` AI trigger button, active trigger badge, last success, last failure,
    last duration, node online/offline row, 10-build trend chart
-3. Toolbar: grid size buttons, page indicator, "newest finished" chip, date,
+3. Toolbar: grid size buttons, page indicator, "newest finished" chip, active AI runs chip, AI model status chip, date,
    theme toggle, config page link, last-updated / stale-data indicator
-4. Auto-refreshes every 10 seconds around the clock
-5. Never scrolls — the grid is pinned to `100vh` and cards drop their lower rows
+4. Clicking `▶ Run` opens the AI Image Discovery & Trigger modal (SSH scan + vLLM ranking + editable parameter preview + Jenkins trigger + completion summary modal)
+5. Auto-refreshes every 10 seconds around the clock
+6. Never scrolls — the grid is pinned to `100vh` and cards drop their lower rows
    through `@container` queries when space runs out
 
 ## File Naming Conventions

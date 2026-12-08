@@ -82,6 +82,9 @@ module.exports = function(store, jenkins, scheduler, deps = {}) {
       triggers: triggerTracker ? triggerTracker.getTriggers() : [],
       settings: store.getSettings(),
       lastPollAt: scheduler.getLastPollAt(),
+      aiStatus: typeof scheduler.getAiStatus === 'function'
+        ? scheduler.getAiStatus()
+        : { connected: false, model: '', message: 'AI status unavailable', checkedAt: null },
       serverTime: Date.now()
     });
   });
@@ -134,6 +137,9 @@ module.exports = function(store, jenkins, scheduler, deps = {}) {
         model: model !== undefined ? model : existing.model
       });
       imageDiscovery.clearDiscoveryCache();
+      if (scheduler && typeof scheduler.pollAiStatusOnce === 'function') {
+        scheduler.pollAiStatusOnce(store, aiClient).catch(() => {});
+      }
       res.json({ success: true });
     } catch (err) {
       console.error('Save AI config error:', err);
@@ -259,6 +265,8 @@ module.exports = function(store, jenkins, scheduler, deps = {}) {
       const alias = typeof req.body.alias === 'string' ? req.body.alias.trim() : jobName;
       const selectedImage = req.body.selectedImage;
       const parameterOverrides = req.body.parameterOverrides;
+      const providedMappedParameters = req.body.mappedParameters;
+      const providedReasoning = typeof req.body.reasoning === 'string' ? req.body.reasoning.trim() : '';
 
       if (!jobName || !selectedImage) {
         return res.status(400).json({ error: 'jobName and selectedImage are required' });
@@ -269,23 +277,44 @@ module.exports = function(store, jenkins, scheduler, deps = {}) {
       }
 
       const jobMeta = await jenkins.fetchJobParameters(jenkinsConfig, jobName);
-      const plan = await aiClient.planJenkinsTriggerParameters(
-        store.getAiConfig(),
-        jobName,
-        jobMeta.parameterDefinitions,
-        selectedImage
-      );
+      if (jobMeta && jobMeta.buildable === false) {
+        return res.status(409).json({ error: `Jenkins job "${jobName}" is disabled and cannot be triggered` });
+      }
 
-      let finalParams = { ...plan.parameters };
-      if (parameterOverrides && typeof parameterOverrides === 'object') {
-        const sanitizedOverrides = aiClient.sanitizeMappedParameters(
-          parameterOverrides,
-          jobMeta.parameterDefinitions
+      const defs = Array.isArray(jobMeta.parameterDefinitions) ? jobMeta.parameterDefinitions : [];
+      let plan;
+      let finalParams;
+
+      // Reuse already-previewed/edited parameters when provided so the triggered
+      // build matches what the user inspected and avoids a redundant LLM call.
+      if (providedMappedParameters && typeof providedMappedParameters === 'object' && !Array.isArray(providedMappedParameters)) {
+        finalParams = aiClient.sanitizeMappedParameters(providedMappedParameters, defs);
+        plan = {
+          parameters: finalParams,
+          reasoning: providedReasoning || 'Used user-inspected parameters.',
+          usedAi: Boolean(req.body.usedAi)
+        };
+      } else {
+        plan = await aiClient.planJenkinsTriggerParameters(
+          store.getAiConfig(),
+          jobName,
+          defs,
+          selectedImage
         );
+        finalParams = { ...plan.parameters };
+      }
+
+      if (parameterOverrides && typeof parameterOverrides === 'object' && !Array.isArray(parameterOverrides)) {
+        const sanitizedOverrides = aiClient.sanitizeMappedParameters(parameterOverrides, defs);
         finalParams = { ...finalParams, ...sanitizedOverrides };
       }
 
-      const triggerResult = await jenkins.triggerJobBuild(jenkinsConfig, jobName, finalParams);
+      const triggerResult = await jenkins.triggerJobBuild(
+        jenkinsConfig,
+        jobName,
+        finalParams,
+        { isParameterized: defs.length > 0 }
+      );
       const tracked = triggerTracker.registerTrigger({
         jobName,
         alias,
@@ -293,7 +322,8 @@ module.exports = function(store, jenkins, scheduler, deps = {}) {
         mappedParameters: finalParams,
         queueId: triggerResult.queueId,
         queueUrl: triggerResult.queueUrl,
-        aiReasoning: plan.reasoning
+        aiReasoning: plan.reasoning,
+        preTriggerBuildNumber: jobMeta.lastBuildNumber
       });
 
       res.json({

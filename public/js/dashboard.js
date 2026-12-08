@@ -57,6 +57,11 @@ let idleRaf = 0;
 let triggerModalCard = null;
 let triggerDiscoveryData = null;
 let selectedImageCandidate = null;
+let previewedMapping = null;
+let discoveryRequestSeq = 0;
+let discoveryAbortController = null;
+let previewRequestSeq = 0;
+let previewAbortController = null;
 let activeSummaryTriggerId = null;
 const dismissedTriggerIds = new Set();
 
@@ -100,6 +105,8 @@ const dom = {
   lastUpdated: document.querySelector('.last-updated'),
   themeToggle: document.getElementById('theme-toggle'),
   currentDate: document.getElementById('current-date'),
+  aiStatusChip: document.getElementById('ai-status-chip'),
+  aiStatusLabel: document.querySelector('#ai-status-chip .ai-status-chip__label'),
   latestChip: document.getElementById('latest-chip'),
   activeRunsChip: document.getElementById('active-runs-chip'),
   toast: document.getElementById('toast'),
@@ -511,11 +518,46 @@ async function fetchDashboardData() {
 
     updateActiveRunsChip();
     checkCompletedTriggers();
+    updateAiStatusChip(state.aiStatus);
     updateFreshnessLabel();
   } catch (e) {
     console.error('Error fetching dashboard data', e);
     updateFreshnessLabel(e.message);
   }
+}
+
+function updateAiStatusChip(aiStatus) {
+  if (!dom.aiStatusChip || !dom.aiStatusLabel) return;
+
+  const model = (aiStatus && aiStatus.model) || 'LLM';
+  const message = (aiStatus && aiStatus.message) || '';
+  let stateClass = 'ai-status-chip--unknown';
+  let label = `AI: ${model}`;
+
+  if (!aiStatus || aiStatus.checkedAt == null) {
+    stateClass = 'ai-status-chip--unknown';
+    label = 'AI: checking...';
+  } else if (aiStatus.connected) {
+    stateClass = 'ai-status-chip--ok';
+    label = `AI: ${model}`;
+  } else if (/not configured/i.test(message)) {
+    stateClass = 'ai-status-chip--unknown';
+    label = 'AI: not set';
+  } else {
+    stateClass = 'ai-status-chip--down';
+    label = `AI: down`;
+  }
+
+  dom.aiStatusChip.classList.remove(
+    'ai-status-chip--ok',
+    'ai-status-chip--down',
+    'ai-status-chip--unknown'
+  );
+  dom.aiStatusChip.classList.add(stateClass);
+  dom.aiStatusLabel.textContent = label;
+  dom.aiStatusChip.title = message
+    ? `AI model status: ${message}`
+    : 'AI model status';
 }
 
 function rebuildAndRenderBoards({ rebuild = false } = {}) {
@@ -872,7 +914,37 @@ function getDisplayDuration(card) {
 /* ------------------------------------------------------------------ *
  * AI Image Discovery & Test Trigger Modal
  * ------------------------------------------------------------------ */
+function abortPendingTriggerRequests() {
+  discoveryRequestSeq += 1;
+  previewRequestSeq += 1;
+  if (discoveryAbortController) {
+    discoveryAbortController.abort();
+    discoveryAbortController = null;
+  }
+  if (previewAbortController) {
+    previewAbortController.abort();
+    previewAbortController = null;
+  }
+}
+
+function isTriggerJobDisabled() {
+  return Boolean(
+    triggerDiscoveryData &&
+    triggerDiscoveryData.jenkinsJob &&
+    triggerDiscoveryData.jenkinsJob.buildable === false
+  );
+}
+
+function renderDefaultParamsHint() {
+  const paramDefs = (triggerDiscoveryData && triggerDiscoveryData.jenkinsJob && triggerDiscoveryData.jenkinsJob.parameterDefinitions) || [];
+  dom.triggerParamsSection.style.display = 'block';
+  dom.triggerParamsBody.innerHTML = paramDefs.length
+    ? `<p class="trigger-params-hint">Target Jenkins job defines ${paramDefs.length} parameter${paramDefs.length === 1 ? '' : 's'} (${escapeHtml(paramDefs.map(p => p.name).join(', '))}). Click "Inspect AI Mapping" to review/edit, or trigger directly to let AI populate them automatically.</p>`
+    : '<p class="trigger-params-hint">Target Jenkins job has no configurable parameters; triggering will launch a standard build.</p>';
+}
+
 function openTriggerModal(card, viewName) {
+  abortPendingTriggerRequests();
   triggerModalCard = {
     jobName: card.jobName,
     alias: card.alias || card.jobName,
@@ -880,6 +952,7 @@ function openTriggerModal(card, viewName) {
   };
   triggerDiscoveryData = null;
   selectedImageCandidate = null;
+  previewedMapping = null;
 
   stopRotation();
   dom.triggerModalTitle.textContent = `Run Test — ${triggerModalCard.alias}`;
@@ -893,14 +966,26 @@ function openTriggerModal(card, viewName) {
 }
 
 function closeTriggerModal() {
+  abortPendingTriggerRequests();
   dom.triggerModal.style.display = 'none';
   triggerModalCard = null;
   triggerDiscoveryData = null;
   selectedImageCandidate = null;
-  startRotation();
+  previewedMapping = null;
+  checkCompletedTriggers();
+  if (!isAnyModalOpen()) {
+    startRotation();
+  }
 }
 
 async function loadTriggerDiscovery(cardInfo, { refresh = false } = {}) {
+  abortPendingTriggerRequests();
+  const reqSeq = ++discoveryRequestSeq;
+  const controller = new AbortController();
+  discoveryAbortController = controller;
+
+  previewedMapping = null;
+  selectedImageCandidate = null;
   dom.triggerLoading.style.display = 'flex';
   dom.triggerLoadingText.textContent = refresh
     ? 'Re-scanning SSH image server and querying AI model...'
@@ -919,9 +1004,11 @@ async function loadTriggerDiscovery(cardInfo, { refresh = false } = {}) {
         alias: cardInfo.alias,
         viewName: cardInfo.viewName,
         refresh
-      })
+      }),
+      signal: controller.signal
     });
     const data = await res.json();
+    if (reqSeq !== discoveryRequestSeq || !triggerModalCard) return;
     if (!res.ok) {
       throw new Error(data.error || `HTTP ${res.status}`);
     }
@@ -929,20 +1016,28 @@ async function loadTriggerDiscovery(cardInfo, { refresh = false } = {}) {
     triggerDiscoveryData = data;
     renderTriggerDiscovery(data);
   } catch (err) {
+    if (err.name === 'AbortError' || reqSeq !== discoveryRequestSeq || !triggerModalCard) return;
     dom.triggerError.textContent = `Failed to discover images: ${err.message}`;
     dom.triggerError.style.display = 'block';
     dom.triggerSelectedSummary.textContent = 'Discovery failed';
   } finally {
-    dom.triggerLoading.style.display = 'none';
-    dom.triggerRefreshBtn.disabled = false;
+    if (reqSeq === discoveryRequestSeq) {
+      discoveryAbortController = null;
+      dom.triggerLoading.style.display = 'none';
+      dom.triggerRefreshBtn.disabled = false;
+    }
   }
 }
 
 function renderTriggerDiscovery(data) {
   dom.triggerResults.style.display = 'block';
+  previewedMapping = null;
 
-  // Busy warning
-  if (data.jenkinsJob && (data.jenkinsJob.building || data.jenkinsJob.inQueue)) {
+  // Busy or disabled warning
+  if (data.jenkinsJob && data.jenkinsJob.buildable === false) {
+    dom.triggerBusyWarning.textContent = 'This Jenkins job is currently disabled and cannot be triggered.';
+    dom.triggerBusyWarning.style.display = 'block';
+  } else if (data.jenkinsJob && (data.jenkinsJob.building || data.jenkinsJob.inQueue)) {
     dom.triggerBusyWarning.textContent = data.jenkinsJob.building
       ? `Note: Build #${data.jenkinsJob.lastBuildNumber || ''} is currently running on Jenkins. Triggering now will place the new test in the Jenkins build queue.`
       : 'Note: This job already has a build queued on Jenkins.';
@@ -965,7 +1060,7 @@ function renderTriggerDiscovery(data) {
     dom.triggerLatestBox.style.display = 'none';
   }
 
-  // Kernels list (up to 3 versions per kernel)
+  // Kernels list (latest current-month build per kernel)
   const kernels = Array.isArray(data.kernels) ? data.kernels : [];
   dom.triggerKernels.innerHTML = '';
 
@@ -1028,12 +1123,7 @@ function renderTriggerDiscovery(data) {
     dom.triggerKernels.appendChild(groupEl);
   });
 
-  // Parameters preview section
-  const paramDefs = (data.jenkinsJob && data.jenkinsJob.parameterDefinitions) || [];
-  dom.triggerParamsSection.style.display = 'block';
-  dom.triggerParamsBody.innerHTML = paramDefs.length
-    ? `<p class="trigger-params-hint">Target Jenkins job defines ${paramDefs.length} parameter${paramDefs.length === 1 ? '' : 's'} (${escapeHtml(paramDefs.map(p => p.name).join(', '))}). Click "Inspect AI Mapping" or trigger directly to let AI populate them automatically.</p>`
-    : '<p class="trigger-params-hint">Target Jenkins job has no configurable parameters; triggering will launch a standard build.</p>';
+  renderDefaultParamsHint();
 
   // Select default candidate
   const initialCandidate = kernels
@@ -1045,16 +1135,114 @@ function renderTriggerDiscovery(data) {
 }
 
 function selectImageVersion(version) {
+  const changed = !selectedImageCandidate || selectedImageCandidate.candidateId !== version.candidateId;
   selectedImageCandidate = version;
+  if (changed) {
+    previewRequestSeq += 1;
+    if (previewAbortController) {
+      previewAbortController.abort();
+      previewAbortController = null;
+    }
+    previewedMapping = null;
+    dom.triggerPreviewBtn.disabled = false;
+    dom.triggerPreviewBtn.textContent = 'Inspect AI Mapping';
+    renderDefaultParamsHint();
+  }
   dom.triggerKernels.querySelectorAll('.version-option').forEach(el => {
     el.classList.toggle('version-option--selected', el.dataset.candidateId === version.candidateId);
   });
   dom.triggerSelectedSummary.textContent = `Selected: Kernel ${version.kernel} • Build #${version.buildId} (${version.osJobDir})`;
-  dom.triggerSubmitBtn.disabled = false;
+  dom.triggerSubmitBtn.disabled = isTriggerJobDisabled();
+}
+
+function renderEditableParamPreview(data, candidateId) {
+  const defs = Array.isArray(data.parameterDefinitions) ? data.parameterDefinitions : [];
+  const mapped = { ...(data.mappedParameters || {}) };
+  previewedMapping = {
+    candidateId,
+    parameters: mapped,
+    reasoning: data.reasoning || '',
+    usedAi: Boolean(data.usedAi)
+  };
+
+  const keys = defs.length ? defs.map(d => d.name) : Object.keys(mapped);
+  if (!keys.length) {
+    dom.triggerParamsBody.innerHTML = `<p class="trigger-params-hint">${escapeHtml(data.reasoning || 'No build parameters will be passed.')}</p>`;
+    return;
+  }
+
+  const defMap = new Map(defs.map(d => [d.name, d]));
+  const reasonEl = document.createElement('p');
+  reasonEl.className = 'trigger-params-reason';
+  reasonEl.textContent = data.reasoning || '';
+
+  const listEl = document.createElement('div');
+  listEl.className = 'param-preview-list';
+
+  keys.forEach(name => {
+    const def = defMap.get(name) || {};
+    const currentVal = mapped[name] !== undefined ? mapped[name] : (def.defaultValue !== undefined ? def.defaultValue : '');
+    const row = document.createElement('div');
+    row.className = 'param-preview-row';
+
+    const label = document.createElement('code');
+    label.textContent = name;
+    label.title = def.description || name;
+    row.appendChild(label);
+
+    if (Array.isArray(def.choices) && def.choices.length > 0) {
+      const select = document.createElement('select');
+      select.className = 'param-preview-input param-preview-select';
+      def.choices.forEach(choice => {
+        const opt = document.createElement('option');
+        opt.value = String(choice);
+        opt.textContent = String(choice);
+        if (String(choice) === String(currentVal)) opt.selected = true;
+        select.appendChild(opt);
+      });
+      mapped[name] = select.value;
+      select.addEventListener('change', () => {
+        if (previewedMapping) previewedMapping.parameters[name] = select.value;
+      });
+      row.appendChild(select);
+    } else if (String(def.type || '').includes('Boolean')) {
+      const checkbox = document.createElement('input');
+      checkbox.type = 'checkbox';
+      checkbox.className = 'param-preview-checkbox';
+      checkbox.checked = currentVal === true || String(currentVal).toLowerCase() === 'true';
+      mapped[name] = checkbox.checked;
+      checkbox.addEventListener('change', () => {
+        if (previewedMapping) previewedMapping.parameters[name] = checkbox.checked;
+      });
+      row.appendChild(checkbox);
+    } else {
+      const input = document.createElement('input');
+      input.type = 'text';
+      input.className = 'param-preview-input';
+      input.value = String(currentVal);
+      mapped[name] = input.value;
+      input.addEventListener('input', () => {
+        if (previewedMapping) previewedMapping.parameters[name] = input.value;
+      });
+      row.appendChild(input);
+    }
+
+    listEl.appendChild(row);
+  });
+
+  dom.triggerParamsBody.replaceChildren(reasonEl, listEl);
 }
 
 async function previewAiTriggerMapping() {
   if (!triggerModalCard || !selectedImageCandidate) return;
+  if (previewAbortController) {
+    previewAbortController.abort();
+  }
+  const reqSeq = ++previewRequestSeq;
+  const controller = new AbortController();
+  previewAbortController = controller;
+  const candidateId = selectedImageCandidate.candidateId;
+
   dom.triggerPreviewBtn.disabled = true;
   dom.triggerPreviewBtn.textContent = 'Analyzing...';
   dom.triggerParamsBody.innerHTML = '<p class="trigger-params-hint">Asking AI to map selected image onto Jenkins parameters...</p>';
@@ -1066,47 +1254,51 @@ async function previewAiTriggerMapping() {
       body: JSON.stringify({
         jobName: triggerModalCard.jobName,
         selectedImage: selectedImageCandidate
-      })
+      }),
+      signal: controller.signal
     });
     const data = await res.json();
+    if (reqSeq !== previewRequestSeq || !triggerModalCard || !selectedImageCandidate || selectedImageCandidate.candidateId !== candidateId) {
+      return;
+    }
     if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
 
-    const entries = Object.entries(data.mappedParameters || {});
-    if (!entries.length) {
-      dom.triggerParamsBody.innerHTML = `<p class="trigger-params-hint">${escapeHtml(data.reasoning || 'No build parameters will be passed.')}</p>`;
-    } else {
-      const rows = entries.map(([k, v]) =>
-        `<div class="param-preview-row"><code>${escapeHtml(k)}</code><span>${escapeHtml(v)}</span></div>`
-      ).join('');
-      dom.triggerParamsBody.innerHTML = `
-        <p class="trigger-params-reason">${escapeHtml(data.reasoning || '')}</p>
-        <div class="param-preview-list">${rows}</div>
-      `;
-    }
+    renderEditableParamPreview(data, candidateId);
   } catch (err) {
+    if (err.name === 'AbortError' || reqSeq !== previewRequestSeq || !triggerModalCard) return;
     dom.triggerParamsBody.innerHTML = `<p class="modal-alert modal-alert--error">Preview failed: ${escapeHtml(err.message)}</p>`;
   } finally {
-    dom.triggerPreviewBtn.disabled = false;
-    dom.triggerPreviewBtn.textContent = 'Inspect AI Mapping';
+    if (reqSeq === previewRequestSeq) {
+      previewAbortController = null;
+      dom.triggerPreviewBtn.disabled = false;
+      dom.triggerPreviewBtn.textContent = 'Inspect AI Mapping';
+    }
   }
 }
 
 async function submitTriggerBuild() {
-  if (!triggerModalCard || !selectedImageCandidate) return;
+  if (!triggerModalCard || !selectedImageCandidate || isTriggerJobDisabled()) return;
 
   dom.triggerSubmitBtn.disabled = true;
   dom.triggerSubmitBtn.textContent = '⏳ Triggering via AI...';
   dom.triggerError.style.display = 'none';
 
   try {
+    const payload = {
+      jobName: triggerModalCard.jobName,
+      alias: triggerModalCard.alias,
+      selectedImage: selectedImageCandidate
+    };
+    if (previewedMapping && previewedMapping.candidateId === selectedImageCandidate.candidateId) {
+      payload.mappedParameters = previewedMapping.parameters;
+      payload.reasoning = previewedMapping.reasoning;
+      payload.usedAi = previewedMapping.usedAi;
+    }
+
     const res = await fetch('/api/ai/trigger-build', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        jobName: triggerModalCard.jobName,
-        alias: triggerModalCard.alias,
-        selectedImage: selectedImageCandidate
-      })
+      body: JSON.stringify(payload)
     });
     const data = await res.json();
     if (!res.ok) {
@@ -1163,7 +1355,7 @@ function onActiveRunsChipClick() {
 }
 
 function checkCompletedTriggers() {
-  if (dom.summaryModal.style.display !== 'none') return;
+  if (isAnyModalOpen()) return;
   const nextCompleted = activeTriggers.find(
     t => t.state === 'COMPLETED' && !t.acknowledged && !dismissedTriggerIds.has(t.id)
   );

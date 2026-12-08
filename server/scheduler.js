@@ -1,14 +1,23 @@
 const POLL_INTERVAL_MS = 60000;
 const CONSOLE_POLL_INTERVAL_MS = 10000;
+const AI_STATUS_POLL_INTERVAL_MS = 60000;
 const MAX_CONCURRENT_JOBS = 5;
 
 let cache = {};
 let cachedViews = [];
 let pollingInterval = null;
 let consolePollingInterval = null;
+let aiStatusPollingInterval = null;
 let pollInFlight = false;
 let consolePollInFlight = false;
+let aiStatusPollInFlight = false;
 let lastPollAt = null;
+let aiStatus = {
+  connected: false,
+  model: '',
+  message: 'AI status not checked yet',
+  checkedAt: null
+};
 const consoleStates = new Map();
 
 // Run `worker` over `items` with a bounded number of in-flight requests, so a
@@ -200,6 +209,81 @@ function stopPolling() {
   }
 }
 
+async function pollAiStatusOnce(store, aiClient) {
+  if (aiStatusPollInFlight || !store || !aiClient || typeof aiClient.testAiConnection !== 'function') {
+    return aiStatus;
+  }
+
+  aiStatusPollInFlight = true;
+  try {
+    const aiConfig = typeof store.getAiConfig === 'function' ? store.getAiConfig() : null;
+    const model = (aiConfig && aiConfig.model) || (aiClient.DEFAULT_MODEL || '');
+    if (!aiConfig || !aiConfig.baseUrl) {
+      aiStatus = {
+        connected: false,
+        model,
+        message: 'AI not configured',
+        checkedAt: Date.now()
+      };
+      return aiStatus;
+    }
+
+    const result = await aiClient.testAiConnection(aiConfig);
+    const configuredModel = model;
+    const available = Array.isArray(result.models) ? result.models : [];
+    const modelReady = !configuredModel || available.length === 0 || available.includes(configuredModel);
+    aiStatus = {
+      connected: Boolean(result.success) && modelReady,
+      model: configuredModel,
+      message: result.success
+        ? (modelReady
+          ? (result.message || `Connected (${configuredModel || 'LLM'})`)
+          : `Connected, but model ${configuredModel} was not listed`)
+        : (result.message || 'AI connection failed'),
+      checkedAt: Date.now()
+    };
+    return aiStatus;
+  } catch (err) {
+    aiStatus = {
+      connected: false,
+      model: aiStatus.model || '',
+      message: err.message || 'AI connection failed',
+      checkedAt: Date.now()
+    };
+    return aiStatus;
+  } finally {
+    aiStatusPollInFlight = false;
+  }
+}
+
+function startAiStatusPolling(store, aiClient) {
+  if (aiStatusPollingInterval) {
+    clearInterval(aiStatusPollingInterval);
+    aiStatusPollingInterval = null;
+  }
+
+  pollAiStatusOnce(store, aiClient).catch(err => {
+    console.error('Initial AI status poll failed:', err.message || err);
+  });
+
+  aiStatusPollingInterval = setInterval(() => {
+    pollAiStatusOnce(store, aiClient).catch(err => {
+      console.error('AI status poll failed:', err.message || err);
+    });
+  }, AI_STATUS_POLL_INTERVAL_MS);
+}
+
+function stopAiStatusPolling() {
+  if (aiStatusPollingInterval) {
+    clearInterval(aiStatusPollingInterval);
+    aiStatusPollingInterval = null;
+  }
+}
+
+function getAiStatus() {
+  return { ...aiStatus };
+}
+
 function getCachedData() {
   return cache;
 }
@@ -250,13 +334,18 @@ function getLastPollAt() {
 module.exports = {
   POLL_INTERVAL_MS,
   CONSOLE_POLL_INTERVAL_MS,
+  AI_STATUS_POLL_INTERVAL_MS,
   startPolling,
   pollOnce,
+  pollAiStatusOnce,
+  startAiStatusPolling,
+  stopAiStatusPolling,
   getCachedData,
   getCachedViews,
   refreshJob,
   setCachedJob,
   removeCachedJob,
   getLastPollAt,
+  getAiStatus,
   stopPolling
 };

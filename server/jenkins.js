@@ -369,7 +369,7 @@ function extractQueueIdFromLocation(locationHeader) {
   return match ? Number(match[1]) : null;
 }
 
-async function triggerJobBuild(jenkinsConfig, jobName, parameters = {}) {
+async function triggerJobBuild(jenkinsConfig, jobName, parameters = {}, options = {}) {
   const { username, password } = jenkinsConfig;
   const base = normalizeUrl(jenkinsConfig.url);
   if (!base || !jobName) {
@@ -390,7 +390,8 @@ async function triggerJobBuild(jenkinsConfig, jobName, parameters = {}) {
     ([key, value]) => key && value !== undefined && value !== null
   );
   const hasParams = paramEntries.length > 0;
-  const endpoint = hasParams
+  const useParamEndpoint = hasParams || Boolean(options && options.isParameterized);
+  const endpoint = useParamEndpoint
     ? `${base}/job/${encodedJobName}/buildWithParameters`
     : `${base}/job/${encodedJobName}/build`;
 
@@ -423,7 +424,7 @@ async function triggerJobBuild(jenkinsConfig, jobName, parameters = {}) {
     queued: true,
     queueId,
     queueUrl,
-    usedParameters: hasParams
+    usedParameters: useParamEndpoint
   };
 }
 
@@ -457,6 +458,9 @@ async function fetchBuildStatus(jenkinsConfig, jobName, buildNumber) {
     username,
     password
   );
+  if (response.status === 404) {
+    return { notFound: true };
+  }
   if (!response.ok) {
     throw new Error(`Failed to fetch build #${buildNumber} for "${jobName}": HTTP ${response.status}`);
   }

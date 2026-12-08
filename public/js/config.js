@@ -177,8 +177,7 @@ async function saveJenkinsConfig(e) {
     
     if (res.ok) {
       showToast('Settings saved');
-      dom.pass.value = '';
-      dom.pass.placeholder = 'Password is set; leave blank to keep it';
+      await loadJenkinsConfig();
       // Auto-reload jobs after saving config
       await fetchJobs();
     } else {
@@ -269,8 +268,7 @@ async function saveAiConfig(e) {
     });
     if (res.ok) {
       showToast('AI settings saved');
-      dom.aiToken.value = '';
-      dom.aiToken.placeholder = 'Token is set; leave blank to keep it';
+      await loadIntegrationsConfig();
     } else {
       showToast('Failed to save AI settings', 'error');
     }
@@ -326,8 +324,7 @@ async function saveSshConfig(e) {
     });
     if (res.ok) {
       showToast('SSH image server settings saved');
-      dom.sshPass.value = '';
-      dom.sshPass.placeholder = 'Password is set; leave blank to keep it';
+      await loadIntegrationsConfig();
     } else {
       showToast('Failed to save SSH settings', 'error');
     }

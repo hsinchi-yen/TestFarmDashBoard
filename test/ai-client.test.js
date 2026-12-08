@@ -100,3 +100,51 @@ test('planJenkinsTriggerParameters maps selected image using LLM and validates a
     global.fetch = originalFetch;
   }
 });
+
+test('sanitizeMappedParameters parses boolean string values accurately', () => {
+  const defs = [
+    { name: 'FORCE_FLASH', type: 'BooleanParameterDefinition', defaultValue: true },
+    { name: 'SKIP_REBOOT', type: 'BooleanParameterDefinition', defaultValue: false },
+    { name: 'VERBOSE', type: 'BooleanParameterDefinition', defaultValue: false }
+  ];
+
+  const sanitized = aiClient.sanitizeMappedParameters(
+    { FORCE_FLASH: 'false', SKIP_REBOOT: '0', VERBOSE: 'true' },
+    defs
+  );
+
+  assert.deepEqual(sanitized, {
+    FORCE_FLASH: false,
+    SKIP_REBOOT: false,
+    VERBOSE: true
+  });
+});
+
+test('chatCompletion disables Qwen3 thinking by default and retries without kwargs on HTTP 400', async () => {
+  const originalFetch = global.fetch;
+  const bodies = [];
+  global.fetch = async (_url, init) => {
+    const parsed = JSON.parse(init.body);
+    bodies.push(parsed);
+    if (bodies.length === 1) {
+      return new Response('Unknown field chat_template_kwargs', { status: 400 });
+    }
+    return new Response(
+      JSON.stringify({ choices: [{ message: { content: '{"ok":true}' } }] }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  };
+
+  try {
+    const res = await aiClient.chatCompletion(
+      { baseUrl: 'http://10.20.30.23:8000/v1', apiToken: 'tok', model: 'Qwen3.8-27B-FP8' },
+      [{ role: 'user', content: 'hi' }]
+    );
+    assert.equal(res.content, '{"ok":true}');
+    assert.equal(bodies.length, 2);
+    assert.deepEqual(bodies[0].chat_template_kwargs, { enable_thinking: false });
+    assert.equal(bodies[1].chat_template_kwargs, undefined);
+  } finally {
+    global.fetch = originalFetch;
+  }
+});

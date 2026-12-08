@@ -56,8 +56,12 @@ test('buildJenkinsWebPath generates paths compatible with OS_Image_Download.robo
   });
 });
 
-test('discoverImagesForCard skips empty builds and returns top 3 valid builds per kernel', async () => {
+test('discoverImagesForCard keeps only latest current-month build per kernel', async () => {
   imageDiscovery.clearDiscoveryCache();
+
+  // Anchor "now" inside the same month as the fixture mtimes so the month gate
+  // is deterministic regardless of when the suite is executed.
+  const nowMs = Date.UTC(2025, 11, 8, 12, 0, 0); // 2025-12-08
 
   // Virtual SFTP directory tree simulating 10.20.30.18:/home/admin/jenkins_home/jobs
   const fsTree = {
@@ -66,13 +70,13 @@ test('discoverImagesForCard skips empty builds and returns top 3 valid builds pe
       dirEntry('yocto-walnascar_6.12.y-nightly'),
       dirEntry('debian-12_v25.06_6.6.y')
     ],
-    // 6.6.y has builds 404 (empty/failed), 403, 402, 401, 400 -> should return 403, 402, 401
+    // 6.6.y: 404 empty, 403/402/401 current-month valid, 399 from previous month
     'jenkins_home/jobs/yocto-scarthgap_6.6.y-nightly/builds': [
       dirEntry('404', 1764804000),
       dirEntry('403', 1764803000),
       dirEntry('402', 1764802000),
       dirEntry('401', 1764801000),
-      dirEntry('400', 1764800000),
+      dirEntry('399', 1762000000), // Nov 2025 — outside month window
       dirEntry('lastSuccessfulBuild', 1764803000)
     ],
     'jenkins_home/jobs/yocto-scarthgap_6.6.y-nightly/builds/404/archive': [],
@@ -89,9 +93,9 @@ test('discoverImagesForCard skips empty builds and returns top 3 valid builds pe
     'jenkins_home/jobs/yocto-scarthgap_6.6.y-nightly/builds/401/archive/build-edm-g-imx8mp-wb-hdmi': [
       fileEntry('tn-image-6.6-401.wic.bz2', 1600000000, 1764801000)
     ],
-    'jenkins_home/jobs/yocto-scarthgap_6.6.y-nightly/builds/400/archive': [dirEntry('build-edm-g-imx8mp-wb-hdmi')],
-    'jenkins_home/jobs/yocto-scarthgap_6.6.y-nightly/builds/400/archive/build-edm-g-imx8mp-wb-hdmi': [
-      fileEntry('tn-image-6.6-400.wic.bz2', 1600000000, 1764800000)
+    'jenkins_home/jobs/yocto-scarthgap_6.6.y-nightly/builds/399/archive': [dirEntry('build-edm-g-imx8mp-wb-hdmi')],
+    'jenkins_home/jobs/yocto-scarthgap_6.6.y-nightly/builds/399/archive/build-edm-g-imx8mp-wb-hdmi': [
+      fileEntry('tn-image-6.6-399.wic.bz2', 1600000000, 1762000000)
     ],
     // 6.12.y has build 12 (newest overall)
     'jenkins_home/jobs/yocto-walnascar_6.12.y-nightly/builds': [
@@ -123,16 +127,81 @@ test('discoverImagesForCard skips empty builds and returns top 3 valid builds pe
     { host: '10.20.30.18', port: 22, username: 'admin', password: 'pw', remoteBasePath: 'jenkins_home/jobs' },
     { baseUrl: '', apiToken: '', model: 'Qwen3.8-27B-FP8' },
     { jobName: 'Yocto edm-g-8mp_w_edm-g-wb_hdmi Test', alias: 'EDM-G-8MP_EDM-G-WB', viewName: 'Yocto Test Farm' },
-    { withSftp: async (_cfg, fn) => fn(mockSftp), refresh: true }
+    { withSftp: async (_cfg, fn) => fn(mockSftp), refresh: true, nowMs }
   );
 
   assert.equal(result.osFamily, 'yocto');
   assert.equal(result.kernels.length, 2);
   assert.equal(result.kernels[0].kernel, '6.12.y');
-  assert.deepEqual(result.kernels[0].versions.map(v => v.buildId), ['12', '11']);
+  assert.deepEqual(result.kernels[0].versions.map(v => v.buildId), ['12']);
   assert.equal(result.kernels[1].kernel, '6.6.y');
-  assert.deepEqual(result.kernels[1].versions.map(v => v.buildId), ['403', '402', '401']);
+  assert.deepEqual(result.kernels[1].versions.map(v => v.buildId), ['403']);
   assert.equal(result.latestRecommendation.kernel, '6.12.y');
   assert.equal(result.latestRecommendation.buildId, '12');
   assert.equal(result.latestRecommendation.bmapFile, 'tn-image-6.12-12.wic.bmap');
+});
+
+test('isModifiedInCurrentMonth includes today and excludes prior months', () => {
+  const nowMs = Date.UTC(2026, 11, 8, 12, 0, 0); // 2026-12-08
+  const { startMs, endMs } = imageDiscovery.getMonthWindow(nowMs);
+  assert.ok(imageDiscovery.isModifiedInCurrentMonth(startMs, nowMs));
+  assert.ok(imageDiscovery.isModifiedInCurrentMonth(nowMs, nowMs));
+  assert.equal(imageDiscovery.isModifiedInCurrentMonth(endMs, nowMs), false);
+  assert.equal(imageDiscovery.isModifiedInCurrentMonth(startMs - 1, nowMs), false);
+});
+
+test('scorePlatformName enforces SoM match, ignores display-only hits, and normalizes underscores', () => {
+  const boardKeywords = ['edm-g-8mp', 'edm-g-imx8mp', 'imx8mp', 'edm-g-wb', 'hdmi'];
+  const primarySom = ['edm-g-imx8mp'];
+
+  assert.ok(imageDiscovery.scorePlatformName('build-edm-g-imx8mp-wb-hdmi', boardKeywords, primarySom) >= 20);
+  assert.ok(imageDiscovery.scorePlatformName('build_edm_g_imx8mp_wb_hdmi', boardKeywords, primarySom) >= 20);
+  assert.equal(imageDiscovery.scorePlatformName('build-axon-imx8mp-wb-hdmi', boardKeywords, primarySom), 0);
+  assert.equal(imageDiscovery.scorePlatformName('build-imx93-11x11-lpddr4x-frdm-hdmi', boardKeywords, primarySom), 0);
+  assert.equal(imageDiscovery.scorePlatformName('generic-hdmi-demo', ['hdmi'], []), 0);
+});
+
+test('isImageArtifact matches both Yocto and Debian _wic_<date> artifacts while excluding metadata', () => {
+  assert.equal(imageDiscovery.isImageArtifact('imx-image-full-edm-g-imx8mp.rootfs-20261203153700.wic.bz2'), true);
+  assert.equal(imageDiscovery.isImageArtifact('edm-g-imx8mp_debian13_v26.6_wic_20261207.xz'), true);
+  assert.equal(imageDiscovery.isImageArtifact('edm-g-imx8mp_debian13_v26.6_wic_20261207.zst'), true);
+  assert.equal(imageDiscovery.isImageArtifact('edm-g-imx8mp_debian13_v25.12_wic_20260703.bz2'), true);
+  assert.equal(imageDiscovery.isImageArtifact('edm-g-imx8mp_debian13_v26.6_wic_20261207.bmap'), false);
+  assert.equal(imageDiscovery.isImageArtifact('edm-g-imx8mp_debian13_v25.12_wic_20260703.md5sum'), false);
+});
+
+test('discoverImagesForCard falls back to latest prior-month release when current month has no builds', async () => {
+  imageDiscovery.clearDiscoveryCache();
+  const nowMs = Date.UTC(2026, 11, 8, 12, 0, 0); // 2026-12-08
+  const juneSec = Math.floor(Date.UTC(2026, 5, 15, 8, 0, 0) / 1000);
+
+  const fsTree = {
+    'jenkins_home/jobs': [dirEntry('debian-13_v26.06_6.12.y')],
+    'jenkins_home/jobs/debian-13_v26.06_6.12.y/builds': [dirEntry('7', juneSec)],
+    'jenkins_home/jobs/debian-13_v26.06_6.12.y/builds/7/archive': [dirEntry('edm-g-imx8mp')],
+    'jenkins_home/jobs/debian-13_v26.06_6.12.y/builds/7/archive/edm-g-imx8mp': [
+      fileEntry('tn-debian13-edm-g-imx8mp.img.xz', 1400000000, juneSec)
+    ]
+  };
+  const mockSftp = {
+    readdir(remotePath, cb) {
+      if (Object.prototype.hasOwnProperty.call(fsTree, remotePath)) {
+        cb(null, fsTree[remotePath]);
+      } else {
+        cb(new Error(`ENOENT: ${remotePath}`));
+      }
+    }
+  };
+
+  const result = await imageDiscovery.discoverImagesForCard(
+    { host: '10.20.30.18', port: 22, username: 'admin', password: 'pw', remoteBasePath: 'jenkins_home/jobs' },
+    { baseUrl: '', apiToken: '', model: 'Qwen3.8-27B-FP8' },
+    { jobName: 'Debian edm-g-8mp_w_edm-g-wb_hdmi Test', alias: 'Debian EDM-G-8MP', viewName: 'Debian Test Farm' },
+    { withSftp: async (_cfg, fn) => fn(mockSftp), refresh: true, nowMs }
+  );
+
+  assert.equal(result.osFamily, 'debian');
+  assert.equal(result.kernels.length, 1);
+  assert.equal(result.latestRecommendation.buildId, '7');
+  assert.equal(result.latestRecommendation.kernel, '6.12.y');
 });

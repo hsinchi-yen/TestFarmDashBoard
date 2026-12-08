@@ -33,6 +33,10 @@
     </div>
     <div class="toolbar__right">
       <span id="current-date" class="current-date"></span>
+      <span id="ai-status-chip" class="ai-status-chip ai-status-chip--unknown" title="AI model status">
+        <span class="ai-status-chip__dot" aria-hidden="true"></span>
+        <span class="ai-status-chip__label">AI: --</span>
+      </span>
       <button id="theme-toggle" class="icon-btn" title="Toggle theme">🌓</button>
       <a href="/config.html" class="icon-btn" title="Settings">⚙️</a>
       <span class="last-updated"></span>
@@ -130,7 +134,7 @@
 
         <section class="trigger-kernels-section">
           <div class="trigger-section-head">
-            <h4>Select Software Image Version (Up to 3 Recent Builds per Kernel)</h4>
+            <h4>Select Software Image Version (Latest Current-Month Build per Kernel)</h4>
           </div>
           <div id="trigger-kernels" class="kernel-list"></div>
         </section>

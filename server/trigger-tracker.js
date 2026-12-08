@@ -1,14 +1,55 @@
+const fs = require('fs');
+const path = require('path');
 const { v4: uuidv4 } = require('uuid');
 
 const TRACKER_POLL_INTERVAL_MS = 5000;
 const COMPLETED_RETENTION_MS = 24 * 60 * 60 * 1000;
+const QUEUE_EXPIRED_GRACE_MS = 5 * 60 * 1000;
 const ACTIVE_STATES = new Set(['QUEUED', 'BUILDING']);
+const DEFAULT_STORAGE_PATH = path.join(__dirname, '..', 'data', 'triggers.json');
 
-function createTriggerTracker() {
+function createTriggerTracker(options = {}) {
+  const storagePath = options.storagePath || null;
+  const queueExpiredGraceMs = Number.isFinite(options.queueExpiredGraceMs)
+    ? options.queueExpiredGraceMs
+    : QUEUE_EXPIRED_GRACE_MS;
   const triggers = new Map();
   let intervalId = null;
   let pollInFlight = false;
   let boundDeps = null;
+
+  function persist() {
+    if (!storagePath) return;
+    try {
+      const dir = path.dirname(storagePath);
+      if (!fs.existsSync(dir)) {
+        fs.mkdirSync(dir, { recursive: true });
+      }
+      const payload = JSON.stringify([...triggers.values()], null, 2);
+      const tmpFile = `${storagePath}.tmp`;
+      fs.writeFileSync(tmpFile, payload, 'utf8');
+      fs.renameSync(tmpFile, storagePath);
+    } catch (err) {
+      console.error('Failed to persist trigger tracker state:', err.message);
+    }
+  }
+
+  function loadFromDisk() {
+    if (!storagePath) return;
+    try {
+      if (!fs.existsSync(storagePath)) return;
+      const raw = JSON.parse(fs.readFileSync(storagePath, 'utf8'));
+      if (!Array.isArray(raw)) return;
+      for (const item of raw) {
+        if (item && item.id && item.jobName) {
+          triggers.set(item.id, item);
+        }
+      }
+      pruneExpired();
+    } catch (err) {
+      console.error('Failed to load persisted triggers:', err.message);
+    }
+  }
 
   function hasActiveTriggers() {
     for (const item of triggers.values()) {
@@ -19,14 +60,17 @@ function createTriggerTracker() {
 
   function pruneExpired() {
     const cutoff = Date.now() - COMPLETED_RETENTION_MS;
+    let changed = false;
     for (const [id, item] of triggers.entries()) {
       if (!ACTIVE_STATES.has(item.state)) {
         const refTime = item.completedAt || item.triggeredAt;
         if (refTime < cutoff) {
           triggers.delete(id);
+          changed = true;
         }
       }
     }
+    if (changed) persist();
   }
 
   function ensurePolling() {
@@ -53,7 +97,8 @@ function createTriggerTracker() {
     mappedParameters,
     queueId,
     queueUrl,
-    aiReasoning
+    aiReasoning,
+    preTriggerBuildNumber
   }) {
     const id = uuidv4();
     const record = {
@@ -63,6 +108,11 @@ function createTriggerTracker() {
       state: 'QUEUED',
       queueId: queueId || null,
       queueUrl: queueUrl || '',
+      queueWhy: '',
+      queueExpiredAt: null,
+      preTriggerBuildNumber: Number.isFinite(Number(preTriggerBuildNumber))
+        ? Number(preTriggerBuildNumber)
+        : null,
       buildNumber: null,
       buildUrl: '',
       selectedImage: selectedImage || null,
@@ -76,6 +126,7 @@ function createTriggerTracker() {
       acknowledged: false
     };
     triggers.set(id, record);
+    persist();
     ensurePolling();
     return record;
   }
@@ -84,6 +135,7 @@ function createTriggerTracker() {
     if (record.state === 'QUEUED') {
       let resolvedBuildNumber = null;
       let resolvedBuildUrl = '';
+      let queueExpired = !record.queueId;
 
       if (record.queueId) {
         const queueItem = await jenkins.fetchQueueItem(jenkinsConfig, record.queueId);
@@ -101,38 +153,92 @@ function createTriggerTracker() {
             failedCases: [],
             source: 'queue-cancelled'
           };
-          return;
+          return true;
         }
         if (queueItem && queueItem.executable && queueItem.executable.number) {
           resolvedBuildNumber = queueItem.executable.number;
           resolvedBuildUrl = queueItem.executable.url || '';
+        } else if (queueItem && queueItem.expired) {
+          queueExpired = true;
+        } else if (queueItem && queueItem.why) {
+          record.queueWhy = queueItem.why;
         }
       }
 
-      // Fallback: if queueId was absent or Jenkins already evicted the queue item,
-      // check the job's lastBuild if its timestamp is near/after our trigger time.
-      if (!resolvedBuildNumber) {
+      // Only fall back to job detail when no queueId exists or Jenkins already
+      // evicted the queue item (404). Never attach to an older running build
+      // while the new queue item is still actively waiting in Jenkins' queue.
+      if (!resolvedBuildNumber && queueExpired) {
         const detail = await jenkins.fetchJobDetail(jenkinsConfig, record.jobName);
-        if (detail && detail.lastBuild && detail.lastBuild.timestamp >= record.triggeredAt - 15000) {
-          resolvedBuildNumber = detail.lastBuild.number;
+        if (detail && detail.lastBuild) {
+          const isNewerBuildNumber = record.preTriggerBuildNumber != null
+            ? detail.lastBuild.number > record.preTriggerBuildNumber
+            : detail.lastBuild.timestamp >= record.triggeredAt - 15000;
+          if (isNewerBuildNumber) {
+            resolvedBuildNumber = detail.lastBuild.number;
+          }
+        }
+
+        if (!resolvedBuildNumber) {
+          if (!record.queueExpiredAt) {
+            record.queueExpiredAt = Date.now();
+            return true;
+          }
+          if (Date.now() - record.queueExpiredAt >= queueExpiredGraceMs) {
+            record.state = 'COMPLETED';
+            record.completedAt = Date.now();
+            record.error = 'Jenkins queue item expired before a build started';
+            record.summary = {
+              buildNumber: null,
+              result: 'ABORTED',
+              duration: 0,
+              total: 0,
+              passed: 0,
+              failed: 0,
+              skipped: 0,
+              failedCases: [],
+              source: 'queue-expired'
+            };
+            return true;
+          }
         }
       }
 
       if (resolvedBuildNumber) {
         record.buildNumber = resolvedBuildNumber;
         record.buildUrl = resolvedBuildUrl;
+        record.queueWhy = '';
         record.state = 'BUILDING';
         record.startedAt = Date.now();
         if (scheduler && typeof scheduler.refreshJob === 'function') {
           scheduler.refreshJob(store, jenkins, record.jobName).catch(() => {});
         }
+        return true;
       }
-      return;
+      return false;
     }
 
     if (record.state === 'BUILDING' && record.buildNumber) {
       const status = await jenkins.fetchBuildStatus(jenkinsConfig, record.jobName, record.buildNumber);
-      if (!status) return;
+      if (!status) return false;
+      if (status.notFound) {
+        record.state = 'COMPLETED';
+        record.completedAt = Date.now();
+        record.error = `Build #${record.buildNumber} was deleted on Jenkins`;
+        record.summary = {
+          buildNumber: record.buildNumber,
+          result: 'ABORTED',
+          duration: 0,
+          buildUrl: record.buildUrl,
+          total: 0,
+          passed: 0,
+          failed: 0,
+          skipped: 0,
+          failedCases: [],
+          source: 'build-not-found'
+        };
+        return true;
+      }
       if (status.url) record.buildUrl = status.url;
 
       if (!status.building && status.result) {
@@ -154,8 +260,10 @@ function createTriggerTracker() {
         if (scheduler && typeof scheduler.refreshJob === 'function') {
           scheduler.refreshJob(store, jenkins, record.jobName).catch(() => {});
         }
+        return true;
       }
     }
+    return false;
   }
 
   async function pollOnce() {
@@ -171,14 +279,17 @@ function createTriggerTracker() {
     }
 
     pollInFlight = true;
+    let mutated = false;
     try {
       for (const record of active) {
         try {
-          await pollOneTrigger(record, jenkinsConfig, jenkins, store, scheduler);
+          const changed = await pollOneTrigger(record, jenkinsConfig, jenkins, store, scheduler);
+          if (changed) mutated = true;
         } catch (err) {
           console.error(`Error tracking trigger ${record.id} (${record.jobName}):`, err.message);
         }
       }
+      if (mutated) persist();
       pruneExpired();
     } finally {
       pollInFlight = false;
@@ -195,6 +306,7 @@ function createTriggerTracker() {
     const record = triggers.get(id);
     if (!record) return null;
     record.acknowledged = true;
+    persist();
     return record;
   }
 
@@ -204,6 +316,8 @@ function createTriggerTracker() {
       intervalId = null;
     }
   }
+
+  loadFromDisk();
 
   return {
     bind,
@@ -215,7 +329,7 @@ function createTriggerTracker() {
   };
 }
 
-const defaultTracker = createTriggerTracker();
+const defaultTracker = createTriggerTracker({ storagePath: DEFAULT_STORAGE_PATH });
 
 module.exports = {
   TRACKER_POLL_INTERVAL_MS,

@@ -117,19 +117,32 @@ async function chatCompletion(aiConfig, messages, options = {}) {
     throw new Error('AI Base URL is not configured');
   }
   const model = (aiConfig && aiConfig.model) || DEFAULT_MODEL;
-  const payload = {
+  const basePayload = {
     model,
     messages,
     temperature: options.temperature !== undefined ? options.temperature : 0.1,
     max_tokens: options.maxTokens || 2048
   };
 
-  const response = await fetch(`${baseUrl}/chat/completions`, {
+  const send = (payload) => fetch(`${baseUrl}/chat/completions`, {
     method: 'POST',
     headers: buildAuthHeaders(aiConfig && aiConfig.apiToken),
     body: JSON.stringify(payload),
     signal: AbortSignal.timeout(options.timeoutMs || AI_TIMEOUT_MS)
   });
+
+  // Disable Qwen3 thinking blocks on vLLM by default so structured JSON calls
+  // complete in <1s without exhausting max_tokens inside <think>. If an OpenAI-
+  // compatible endpoint rejects chat_template_kwargs (HTTP 400/422), retry once
+  // with the standard payload.
+  const payloadWithKwargs = options.enableThinking === true
+    ? basePayload
+    : { ...basePayload, chat_template_kwargs: { enable_thinking: false } };
+
+  let response = await send(payloadWithKwargs);
+  if (!response.ok && (response.status === 400 || response.status === 422) && payloadWithKwargs !== basePayload) {
+    response = await send(basePayload);
+  }
 
   if (!response.ok) {
     const text = await response.text().catch(() => '');
@@ -137,9 +150,8 @@ async function chatCompletion(aiConfig, messages, options = {}) {
   }
 
   const data = await response.json();
-  const content = data && data.choices && data.choices[0] && data.choices[0].message
-    ? data.choices[0].message.content
-    : '';
+  const message = data && data.choices && data.choices[0] && data.choices[0].message;
+  const content = (message && (message.content || message.reasoning_content)) || '';
   return { content, model: data.model || model };
 }
 
@@ -155,6 +167,25 @@ function detectOsFamily(cardContext) {
   if (combined.includes('ubuntu')) return 'ubuntu';
   if (combined.includes('android')) return 'android';
   return 'unknown';
+}
+
+const DISPLAY_KEYWORDS = new Set([
+  'hdmi', 'lcd', 'lvds', 'lvds10', 'lvds7', 'lvds15', 'mipi', 'mipi5', 'mipi8',
+  'mipilcd', 'edp', 'vga', 'dsi', 'dp', 'rgb'
+]);
+
+const SOM_FAMILY_PATTERN = /^(edm-g|edm|pico|axon|flex|wand|tek|tep|rodin|xore|ts|t[0-9]{2}|imx)-/i;
+
+function isDisplayKeyword(token) {
+  const lower = String(token || '').toLowerCase().trim();
+  return DISPLAY_KEYWORDS.has(lower) || /^(?:lvds|mipi|lcd|hdmi)\d*$/.test(lower);
+}
+
+function extractPrimarySomKeywords(cardContext) {
+  const all = extractBoardKeywords(cardContext);
+  const fullSom = all.filter(kw => SOM_FAMILY_PATTERN.test(kw) && /imx\d|am\d|mt\d|rk\d/i.test(kw));
+  if (fullSom.length) return fullSom;
+  return all.filter(kw => SOM_FAMILY_PATTERN.test(kw) && !isDisplayKeyword(kw));
 }
 
 function extractBoardKeywords(cardContext) {
@@ -192,6 +223,10 @@ function heuristicMatchImageJobs(cardContext, remoteJobDirs) {
       lower.includes(osFamily) ||
       (osFamily === 'debian' && lower.includes('ubuntu-debian'));
     if (!matchesOs) continue;
+    // Skip clearly unrelated utility/non-image jobs in fallback mode
+    if (/^(?:ota-|lavalab-|ti[-_]|nxp-evk-|enersys-)/i.test(dir) || /layers|script|reproducibility/i.test(lower)) {
+      continue;
+    }
     matched.push({
       jobDir: dir,
       kernel: extractKernelFromName(dir),
@@ -212,12 +247,23 @@ async function selectMatchingImageJobs(aiConfig, cardContext, remoteJobDirs) {
     return { ...fallback, usedAi: false };
   }
 
+  // Narrow the directory list sent to the LLM by OS family when known
+  // so the prompt stays compact and avoids unrelated OS jobs.
+  const osFamily = fallback.osFamily;
+  const candidateDirs = osFamily === 'unknown'
+    ? remoteJobDirs
+    : remoteJobDirs.filter(dir => {
+        const lower = dir.toLowerCase();
+        return lower.includes(osFamily) || (osFamily === 'debian' && lower.includes('ubuntu-debian'));
+      });
+  const dirsForPrompt = candidateDirs.length ? candidateDirs : remoteJobDirs;
+
   const dirSet = new Set(remoteJobDirs);
   const systemPrompt = [
     'You are an embedded Linux CI/CD assistant for TechNexion Test Farm.',
     'Given a Test Farm Jenkins job and a list of image-builder job directories on the Jenkins image server,',
     'identify the OS family, board/SoM matching keywords (note shorthand like 8mp=imx8mp, 8mm=imx8mm, 93=imx93, 95=imx95),',
-    'and EVERY matching image-builder directory across ALL available kernel versions.',
+    'and ONLY the TechNexion OS image-builder directories across available kernel versions that produce bootable images for this board (exclude TI/NXP-EVK/customer-specific/ota-layers/test-script directories).',
     'Return ONLY valid JSON with schema:',
     '{"osFamily":"yocto|debian|ubuntu|android|unknown","boardKeywords":["string"],"matchedJobDirs":[{"jobDir":"exact dir name","kernel":"e.g. 6.6.y","osRelease":"human label"}]}'
   ].join(' ');
@@ -228,14 +274,14 @@ async function selectMatchingImageJobs(aiConfig, cardContext, remoteJobDirs) {
       alias: cardContext.alias || '',
       viewName: cardContext.viewName || ''
     },
-    remoteJobDirectories: remoteJobDirs
+    remoteJobDirectories: dirsForPrompt
   });
 
   try {
     const { content } = await chatCompletion(aiConfig, [
       { role: 'system', content: systemPrompt },
       { role: 'user', content: userPrompt }
-    ], { temperature: 0.05, maxTokens: 1536 });
+    ], { temperature: 0.05, maxTokens: 2048 });
 
     const parsed = extractJsonFromLlmText(content);
     if (!parsed || !Array.isArray(parsed.matchedJobDirs)) {
@@ -306,7 +352,8 @@ function buildDeterministicRanking(candidates) {
         if (timeDiff !== 0) return timeDiff;
         return Number(b.buildId) - Number(a.buildId);
       });
-      // Keep distinct buildIds (preferring highest matchScore for each buildId), top 3
+      // Keep only the single latest build per kernel to shrink the Run modal
+      // and the SSH/AI discovery payload.
       const seenBuilds = new Set();
       const topVersions = [];
       for (const item of sorted) {
@@ -314,7 +361,7 @@ function buildDeterministicRanking(candidates) {
         if (seenBuilds.has(buildKey)) continue;
         seenBuilds.add(buildKey);
         topVersions.push(item);
-        if (topVersions.length >= 3) break;
+        if (topVersions.length >= 1) break;
       }
       return {
         kernel,
@@ -350,7 +397,14 @@ async function rankDiscoveredImages(aiConfig, cardContext, candidates) {
   }
 
   const byId = new Map(candidates.map(c => [c.candidateId, c]));
-  const compactCandidates = candidates.map(c => ({
+  const topCandidates = [...candidates]
+    .sort((a, b) => {
+      if ((b.matchScore || 0) !== (a.matchScore || 0)) return (b.matchScore || 0) - (a.matchScore || 0);
+      return (b.modifiedMs || 0) - (a.modifiedMs || 0);
+    })
+    .slice(0, 60);
+
+  const compactCandidates = topCandidates.map(c => ({
     candidateId: c.candidateId,
     kernel: c.kernel,
     osJobDir: c.osJobDir,
@@ -364,11 +418,11 @@ async function rankDiscoveredImages(aiConfig, cardContext, candidates) {
   const systemPrompt = [
     'You are an embedded Linux QA assistant selecting the best matching OS images for a Test Farm board.',
     'You are given verified SSH-discovered image candidates with candidateId values.',
-    '1. Select ONLY candidates that truly match the target board/SoM/carrier/display.',
+    '1. Select ONLY candidates whose SoM/board strictly matches the target board (reject different SoM families such as axon vs edm-g or different SoCs such as imx93/imx6 vs imx8mp).',
     '2. Pick ONE overall latestRecommendation candidateId (the newest valid release for this board) with a concise 1-sentence reason.',
-    '3. Group valid candidates by kernel version (newest kernel first), listing up to the 3 most recent candidateIds per kernel.',
+    '3. Group valid candidates by kernel version (newest kernel first), listing ONLY the single most recent candidateId per kernel.',
     'NEVER invent candidateIds. Return ONLY valid JSON:',
-    '{"latestCandidateId":"string","latestReason":"string","kernels":[{"kernel":"string","candidateIds":["id1","id2","id3"]}]}'
+    '{"latestCandidateId":"string","latestReason":"string","kernels":[{"kernel":"string","candidateIds":["id1"]}]}'
   ].join(' ');
 
   const userPrompt = JSON.stringify({
@@ -384,7 +438,7 @@ async function rankDiscoveredImages(aiConfig, cardContext, candidates) {
     const { content } = await chatCompletion(aiConfig, [
       { role: 'system', content: systemPrompt },
       { role: 'user', content: userPrompt }
-    ], { temperature: 0.05, maxTokens: 1536 });
+    ], { temperature: 0.05, maxTokens: 2048 });
 
     const parsed = extractJsonFromLlmText(content);
     if (!parsed || !Array.isArray(parsed.kernels)) {
@@ -400,7 +454,7 @@ async function rankDiscoveredImages(aiConfig, cardContext, candidates) {
         if (seen.has(cid) || !byId.has(cid)) continue;
         seen.add(cid);
         versions.push(byId.get(cid));
-        if (versions.length >= 3) break;
+        if (versions.length >= 1) break;
       }
       if (versions.length) {
         kernels.push({
@@ -468,6 +522,21 @@ function heuristicPlanJenkinsParameters(parameterDefinitions, selectedImage) {
   };
 }
 
+function parseBooleanParam(value) {
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'number') return value !== 0;
+  if (typeof value === 'string') {
+    const norm = value.trim().toLowerCase();
+    if (norm === 'false' || norm === '0' || norm === 'no' || norm === 'off' || norm === '') {
+      return false;
+    }
+    if (norm === 'true' || norm === '1' || norm === 'yes' || norm === 'on') {
+      return true;
+    }
+  }
+  return Boolean(value);
+}
+
 function sanitizeMappedParameters(rawParams, parameterDefinitions) {
   const allowed = new Map((parameterDefinitions || []).map(def => [def.name, def]));
   const safe = {};
@@ -482,7 +551,7 @@ function sanitizeMappedParameters(rawParams, parameterDefinitions) {
           safe[key] = strVal;
         }
       } else if (String(def.type || '').includes('Boolean')) {
-        safe[key] = Boolean(value);
+        safe[key] = parseBooleanParam(value);
       } else {
         safe[key] = String(value);
       }
@@ -565,10 +634,13 @@ module.exports = {
   chatCompletion,
   extractKernelFromName,
   detectOsFamily,
+  isDisplayKeyword,
   extractBoardKeywords,
+  extractPrimarySomKeywords,
   heuristicMatchImageJobs,
   selectMatchingImageJobs,
   rankDiscoveredImages,
   planJenkinsTriggerParameters,
+  parseBooleanParam,
   sanitizeMappedParameters
 };

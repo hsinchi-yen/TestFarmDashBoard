@@ -36,11 +36,14 @@ A Dockerized web dashboard for monitoring Jenkins test build statuses in real-ti
 ```
 TestFarmDashBoard/
 ├── server/
-│   ├── index.js        # Express server entry
-│   ├── jenkins.js       # Jenkins API module
-│   ├── store.js         # JSON file storage
-│   ├── scheduler.js     # Polling scheduler + memory cache
-│   └── routes.js        # API route definitions
+│   ├── index.js           # Express server entry
+│   ├── jenkins.js         # Jenkins API module (jobs, views, params, CSRF trigger, summary)
+│   ├── ai-client.js       # OpenAI-compatible vLLM client (Qwen3 non-thinking JSON)
+│   ├── image-discovery.js # SSH/SFTP current-month image scanner + web path builder
+│   ├── trigger-tracker.js # Triggered build lifecycle tracker (persisted to data/triggers.json)
+│   ├── store.js           # JSON file storage
+│   ├── scheduler.js       # Polling scheduler (Jenkins + console + AI status) + cache
+│   └── routes.js          # API route definitions
 ├── public/
 │   ├── index.html       # Dashboard page
 │   ├── config.html      # Configuration page
@@ -63,7 +66,17 @@ TestFarmDashBoard/
 | GET | `/api/jenkins/config` | Get Jenkins config (password masked) |
 | GET | `/api/jenkins/jobs` | List all Jenkins jobs |
 | GET | `/api/dashboard/data` | Get cached build data for all cards (map of jobName → detail) |
-| GET | `/api/dashboard/state` | **Preferred.** Cards + build data + settings + `serverTime` in one round-trip; `serverTime` lets the browser correct a skewed kiosk clock |
+| GET | `/api/dashboard/state` | **Preferred.** Cards + views + build data + triggers + aiStatus + settings + `serverTime` in one round-trip |
+| GET | `/api/integrations/config` | Get AI (vLLM) & Image Server (SSH) config (secrets masked) |
+| POST | `/api/integrations/ai/test` | Test AI vLLM endpoint and list available models |
+| POST | `/api/integrations/ai/save` | Save AI config, clear discovery cache, refresh AI status |
+| POST | `/api/integrations/ssh/test` | Test SSH/SFTP connectivity to image build server |
+| POST | `/api/integrations/ssh/save` | Save SSH image server config and clear discovery cache |
+| POST | `/api/ai/discover-images` | Scan current-month SSH images & rank latest per kernel via AI |
+| POST | `/api/ai/preview-trigger` | Preview AI-mapped Jenkins parameters for a selected image |
+| POST | `/api/ai/trigger-build` | Trigger Jenkins build (with CSRF crumb) and start tracking |
+| GET | `/api/triggers` | List active and recent (24h) tracked triggers |
+| POST | `/api/triggers/:id/ack` | Acknowledge completed trigger summary |
 | POST | `/api/cards` | Add monitoring card |
 | DELETE | `/api/cards/:id` | Remove card |
 | PUT | `/api/cards/:id` | Update card (alias, etc.) |

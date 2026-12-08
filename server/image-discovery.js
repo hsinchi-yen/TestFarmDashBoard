@@ -3,11 +3,18 @@ const aiClient = require('./ai-client');
 
 const SSH_TIMEOUT_MS = 15000;
 const DISCOVERY_CACHE_TTL_MS = 2 * 60 * 1000;
-const MAX_BUILDS_PER_JOB_TO_SCAN = 20;
-const MAX_VALID_BUILDS_PER_JOB = 3;
+// Keep the SSH walk shallow: only the newest few build dirs, and stop after the
+// first valid image for each job. Combined with the current-month gate this cuts
+// discovery latency dramatically versus scanning 20 builds x top-3 artifacts.
+const MAX_BUILDS_PER_JOB_TO_SCAN = 8;
+const MAX_FALLBACK_BUILDS_PER_JOB = 3;
+const MAX_VALID_BUILDS_PER_JOB = 1;
 const MAX_ARCHIVE_WALK_DEPTH = 4;
+const MAX_CONCURRENT_JOB_SCANS = 4;
 
-const IMAGE_FILE_PATTERN = /\.(?:wic(?:\.(?:bz2|xz|gz|zst))?|img(?:\.(?:bz2|xz|gz|zst))?|sdcard(?:\.(?:bz2|xz|gz|zst))?|iso|tar\.(?:bz2|xz|gz))$/i;
+// Matches both Yocto (*.wic.bz2, *.img.xz, *.sdcard.bz2, *.tar.bz2) and
+// TechNexion Debian/Ubuntu (*_wic_20261207.xz, *_wic_20261207.bz2, *_wic_20261207.zst).
+const IMAGE_FILE_PATTERN = /(?:(?:\.(?:wic|img|sdcard)(?:\.(?:bz2|xz|gz|zst))?|\.(?:iso|tar\.(?:bz2|xz|gz)))|(?:[_-](?:wic|img|sdcard)[^/]*\.(?:bz2|xz|gz|zst)))$/i;
 const BMAP_FILE_PATTERN = /\.bmap$/i;
 
 const discoveryCache = new Map();
@@ -154,20 +161,59 @@ async function testSshConnection(imageServerConfig, options = {}) {
   }
 }
 
-function scorePlatformName(dirName, boardKeywords) {
-  const lower = String(dirName || '').toLowerCase();
-  if (!lower) return 0;
-  let score = 0;
-  for (const kw of (boardKeywords || [])) {
-    if (!kw) continue;
-    if (lower === kw) {
-      score += 10;
-    } else if (lower.includes(kw)) {
-      // Longer keyword matches (e.g. "edm-g-imx8mp") carry stronger signal
-      score += Math.max(2, Math.min(8, Math.floor(kw.length / 2)));
+function normalizeIdentifier(value) {
+  return String(value || '').toLowerCase().replace(/_/g, '-').trim();
+}
+
+function scorePlatformName(dirName, boardKeywords, primarySomKeywords = []) {
+  const normDir = normalizeIdentifier(dirName);
+  if (!normDir) return 0;
+
+  const normPrimary = (primarySomKeywords || []).map(normalizeIdentifier).filter(Boolean);
+  let matchedPrimarySom = false;
+  if (normPrimary.length > 0) {
+    matchedPrimarySom = normPrimary.some(som => normDir.includes(som));
+    // Reject directories belonging to a different SoM family/chip when we know
+    // the target board's exact SoM identifier (e.g. edm-g-imx8mp vs axon-imx8mp).
+    if (!matchedPrimarySom) {
+      return 0;
     }
   }
-  return score;
+
+  let boardScore = matchedPrimarySom ? 20 : 0;
+  let displayBonus = 0;
+
+  for (const rawKw of (boardKeywords || [])) {
+    const kw = normalizeIdentifier(rawKw);
+    if (!kw) continue;
+    const isDisplay = aiClient.isDisplayKeyword(kw);
+    if (normDir === kw) {
+      if (isDisplay) displayBonus += 3;
+      else boardScore += 10;
+    } else if (normDir.includes(kw)) {
+      const pts = Math.max(2, Math.min(8, Math.floor(kw.length / 2)));
+      if (isDisplay) displayBonus += Math.min(3, pts);
+      else boardScore += pts;
+    }
+  }
+
+  // Never match solely on display tokens (e.g. "hdmi", "lcd") without a board/SoM match
+  if (boardScore === 0) return 0;
+  return boardScore + displayBonus;
+}
+
+async function mapWithConcurrency(items, limit, worker) {
+  if (!items.length) return [];
+  const results = new Array(items.length);
+  let cursor = 0;
+  const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (cursor < items.length) {
+      const idx = cursor++;
+      results[idx] = await worker(items[idx], idx);
+    }
+  });
+  await Promise.all(runners);
+  return results;
 }
 
 async function findArtifactsUnderDir(sftp, baseArchiveDir, relPath, depth = 0) {
@@ -222,7 +268,21 @@ async function findArtifactsUnderDir(sftp, baseArchiveDir, relPath, depth = 0) {
   return results;
 }
 
-async function scanJobBuildsForBoard(sftp, remoteBasePath, matchedJob, boardKeywords) {
+function getMonthWindow(nowMs = Date.now()) {
+  const now = new Date(nowMs);
+  const start = new Date(now.getFullYear(), now.getMonth(), 1);
+  // Exclusive end = first moment of next month, so "today" is included.
+  const end = new Date(now.getFullYear(), now.getMonth() + 1, 1);
+  return { startMs: start.getTime(), endMs: end.getTime() };
+}
+
+function isModifiedInCurrentMonth(mtimeMs, nowMs = Date.now()) {
+  if (!mtimeMs) return false;
+  const { startMs, endMs } = getMonthWindow(nowMs);
+  return mtimeMs >= startMs && mtimeMs < endMs;
+}
+
+async function scanJobBuildsForBoard(sftp, remoteBasePath, matchedJob, boardKeywords, options = {}) {
   const buildsRoot = path.posix.join(remoteBasePath, matchedJob.jobDir, 'builds');
   let entries;
   try {
@@ -231,6 +291,14 @@ async function scanJobBuildsForBoard(sftp, remoteBasePath, matchedJob, boardKeyw
     return [];
   }
 
+  const nowMs = options.nowMs != null ? options.nowMs : Date.now();
+  const restrictToCurrentMonth = options.restrictToCurrentMonth !== false;
+  const maxBuildsToScan = Number.isInteger(options.maxBuildsToScan) && options.maxBuildsToScan > 0
+    ? options.maxBuildsToScan
+    : MAX_BUILDS_PER_JOB_TO_SCAN;
+  // Gate on build-directory mtime before opening archives — that is the main
+  // query-time win. Only keep current-calendar-month builds, newest first,
+  // unless running the bounded fallback for periodic-release jobs (e.g. Debian).
   const numericBuilds = entries
     .filter(e => isDirectoryEntry(e) && /^\d+$/.test(e.filename))
     .map(e => ({
@@ -238,11 +306,14 @@ async function scanJobBuildsForBoard(sftp, remoteBasePath, matchedJob, boardKeyw
       buildNum: Number(e.filename),
       mtimeMs: ((e.attrs && e.attrs.mtime) || 0) * 1000
     }))
+    .filter(b => !restrictToCurrentMonth || isModifiedInCurrentMonth(b.mtimeMs, nowMs))
     .sort((a, b) => b.buildNum - a.buildNum)
-    .slice(0, MAX_BUILDS_PER_JOB_TO_SCAN);
+    .slice(0, maxBuildsToScan);
 
   const candidates = [];
   let validBuildCount = 0;
+
+  const primarySomKeywords = options.primarySomKeywords || [];
 
   for (const build of numericBuilds) {
     if (validBuildCount >= MAX_VALID_BUILDS_PER_JOB) break;
@@ -258,7 +329,7 @@ async function scanJobBuildsForBoard(sftp, remoteBasePath, matchedJob, boardKeyw
       .filter(e => isDirectoryEntry(e) && !e.filename.startsWith('.'))
       .map(e => ({
         name: e.filename,
-        score: scorePlatformName(e.filename, boardKeywords)
+        score: scorePlatformName(e.filename, boardKeywords, primarySomKeywords)
       }))
       .filter(p => p.score > 0)
       .sort((a, b) => b.score - a.score)
@@ -319,30 +390,66 @@ async function discoverImagesForCard(imageServerConfig, aiConfig, cardContext, o
   const sessionRunner = options.withSftp || withSftpSession;
   const ai = options.aiClient || aiClient;
 
-  const discovered = await sessionRunner(imageServerConfig, async (sftp) => {
+  const nowMs = options.nowMs != null ? options.nowMs : now;
+
+  // Step 1: Read remote job directory names in a short SFTP session, then close
+  // before calling the LLM so an idle SSH timeout cannot drop the session.
+  const remoteJobDirs = await sessionRunner(imageServerConfig, async (sftp) => {
     const rootEntries = await sftpReaddir(sftp, basePath);
-    const remoteJobDirs = rootEntries
+    return rootEntries
       .filter(e => isDirectoryEntry(e) && !e.filename.startsWith('.'))
       .map(e => e.filename)
       .sort();
-
-    const matchPlan = await ai.selectMatchingImageJobs(aiConfig, cardContext, remoteJobDirs);
-    const allCandidates = [];
-
-    for (const matchedJob of matchPlan.matchedJobDirs) {
-      const jobCandidates = await scanJobBuildsForBoard(
-        sftp,
-        basePath,
-        matchedJob,
-        matchPlan.boardKeywords
-      );
-      allCandidates.push(...jobCandidates);
-    }
-
-    return { matchPlan, allCandidates, remoteJobDirsCount: remoteJobDirs.length };
   });
 
-  const ranked = await ai.rankDiscoveredImages(aiConfig, cardContext, discovered.allCandidates);
+  // Step 2: Ask AI (or heuristic fallback) which job directories to scan
+  const matchPlan = await ai.selectMatchingImageJobs(aiConfig, cardContext, remoteJobDirs);
+  const primarySomKeywords = typeof ai.extractPrimarySomKeywords === 'function'
+    ? ai.extractPrimarySomKeywords(cardContext)
+    : aiClient.extractPrimarySomKeywords(cardContext);
+
+  // Step 3: Scan matched job directories concurrently over a fresh SFTP session.
+  // Prefer current-month builds for speed; if zero candidates exist in the
+  // current month (e.g. periodic Debian releases or start of month), fall back
+  // to the latest few builds per matched job so the board remains runnable.
+  const allCandidates = matchPlan.matchedJobDirs.length
+    ? await sessionRunner(imageServerConfig, async (sftp) => {
+        const currentMonthLists = await mapWithConcurrency(
+          matchPlan.matchedJobDirs,
+          MAX_CONCURRENT_JOB_SCANS,
+          (matchedJob) => scanJobBuildsForBoard(
+            sftp,
+            basePath,
+            matchedJob,
+            matchPlan.boardKeywords,
+            { nowMs, primarySomKeywords, restrictToCurrentMonth: true }
+          )
+        );
+        const currentMonthCandidates = currentMonthLists.flat();
+        if (currentMonthCandidates.length > 0) {
+          return currentMonthCandidates;
+        }
+        const fallbackLists = await mapWithConcurrency(
+          matchPlan.matchedJobDirs,
+          MAX_CONCURRENT_JOB_SCANS,
+          (matchedJob) => scanJobBuildsForBoard(
+            sftp,
+            basePath,
+            matchedJob,
+            matchPlan.boardKeywords,
+            {
+              nowMs,
+              primarySomKeywords,
+              restrictToCurrentMonth: false,
+              maxBuildsToScan: MAX_FALLBACK_BUILDS_PER_JOB
+            }
+          )
+        );
+        return fallbackLists.flat();
+      })
+    : [];
+
+  const ranked = await ai.rankDiscoveredImages(aiConfig, cardContext, allCandidates);
 
   const result = {
     card: {
@@ -351,10 +458,10 @@ async function discoverImagesForCard(imageServerConfig, aiConfig, cardContext, o
       viewName: cardContext.viewName || ''
     },
     model: (aiConfig && aiConfig.model) || aiClient.DEFAULT_MODEL,
-    osFamily: discovered.matchPlan.osFamily,
-    boardKeywords: discovered.matchPlan.boardKeywords,
-    matchedJobDirs: discovered.matchPlan.matchedJobDirs.map(m => m.jobDir),
-    usedAi: Boolean(discovered.matchPlan.usedAi || ranked.usedAi),
+    osFamily: matchPlan.osFamily,
+    boardKeywords: matchPlan.boardKeywords,
+    matchedJobDirs: matchPlan.matchedJobDirs.map(m => m.jobDir),
+    usedAi: Boolean(matchPlan.usedAi || ranked.usedAi),
     latestRecommendation: ranked.latestRecommendation,
     kernels: ranked.kernels,
     scannedAt: new Date(now).toISOString(),
@@ -375,6 +482,8 @@ module.exports = {
   buildJenkinsWebPath,
   parseJenkinsWebPath,
   scorePlatformName,
+  getMonthWindow,
+  isModifiedInCurrentMonth,
   testSshConnection,
   discoverImagesForCard,
   clearDiscoveryCache

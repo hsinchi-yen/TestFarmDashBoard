@@ -193,6 +193,56 @@ body {
   white-space: nowrap;
 }
 
+.ai-status-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.25rem 0.65rem;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--color-border);
+  background-color: var(--color-surface);
+  color: var(--color-text-secondary);
+  font-size: 0.75rem;
+  font-weight: 600;
+  white-space: nowrap;
+  max-width: 220px;
+}
+
+.ai-status-chip__label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ai-status-chip__dot {
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 50%;
+  background-color: var(--color-text-secondary);
+  flex: 0 0 auto;
+}
+
+.ai-status-chip--ok {
+  color: var(--color-success);
+  border-color: color-mix(in srgb, var(--color-success) 35%, var(--color-border));
+}
+
+.ai-status-chip--ok .ai-status-chip__dot {
+  background-color: var(--color-success);
+}
+
+.ai-status-chip--down {
+  color: var(--color-failure);
+  border-color: color-mix(in srgb, var(--color-failure) 35%, var(--color-border));
+}
+
+.ai-status-chip--down .ai-status-chip__dot {
+  background-color: var(--color-failure);
+}
+
+.ai-status-chip--unknown .ai-status-chip__dot {
+  background-color: var(--color-text-secondary);
+}
+
 .toolbar__back {
   color: var(--color-text-secondary);
   text-decoration: none;
@@ -1767,7 +1817,7 @@ input:focus {
 
 .param-preview-row {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   gap: 8px;
   font-family: 'JetBrains Mono', monospace;
   font-size: 0.75rem;
@@ -1786,6 +1836,30 @@ input:focus {
 .param-preview-row span {
   word-break: break-all;
   color: var(--color-text);
+}
+
+.param-preview-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 4px 8px;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 0.75rem;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background-color: var(--color-bg);
+  color: var(--color-text);
+}
+
+.param-preview-input:focus {
+  outline: none;
+  border-color: var(--color-primary);
+}
+
+.param-preview-checkbox {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--color-primary);
+  cursor: pointer;
 }
 
 .trigger-selected-summary {

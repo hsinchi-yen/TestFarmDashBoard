@@ -4,6 +4,7 @@ const store = require('./store');
 const jenkins = require('./jenkins');
 const scheduler = require('./scheduler');
 const triggerTracker = require('./trigger-tracker');
+const aiClient = require('./ai-client');
 const createRoutes = require('./routes');
 
 const app = express();
@@ -38,6 +39,9 @@ if (jenkinsConfig && jenkinsConfig.url) {
   scheduler.startPolling(store, jenkins);
 }
 
+// AI model status is independent of Jenkins — keep the toolbar indicator fresh.
+scheduler.startAiStatusPolling(store, aiClient);
+
 const server = app.listen(PORT, () => {
   console.log(`Test Farm Dashboard server is running on http://localhost:${PORT}`);
 });
@@ -47,6 +51,7 @@ const server = app.listen(PORT, () => {
   process.on(signal, () => {
     console.log(`Received ${signal}, shutting down...`);
     scheduler.stopPolling();
+    scheduler.stopAiStatusPolling();
     triggerTracker.stop();
     server.close(() => process.exit(0));
   });

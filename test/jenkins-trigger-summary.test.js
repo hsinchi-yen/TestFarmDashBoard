@@ -145,3 +145,87 @@ test('triggerTracker transitions QUEUED -> BUILDING -> COMPLETED with summary an
   assert.equal(tracker.getTriggers()[0].acknowledged, true);
   tracker.stop();
 });
+
+test('triggerJobBuild uses buildWithParameters when job is parameterized even with empty params', async () => {
+  const originalFetch = global.fetch;
+  const calls = [];
+
+  global.fetch = async (url, init = {}) => {
+    calls.push({ url: String(url), method: init.method || 'GET' });
+    if (String(url).includes('/crumbIssuer/api/json')) {
+      return new Response('', { status: 404 });
+    }
+    return new Response('', {
+      status: 201,
+      headers: { location: 'http://10.88.95.1:8080/queue/item/123/' }
+    });
+  };
+
+  try {
+    const res = await jenkins.triggerJobBuild(
+      { url: 'http://10.88.95.1:8080', username: 'u', password: 'p' },
+      'Parameterized Job',
+      {},
+      { isParameterized: true }
+    );
+    assert.equal(res.usedParameters, true);
+    assert.match(calls[1].url, /\/buildWithParameters$/);
+  } finally {
+    global.fetch = originalFetch;
+  }
+});
+
+test('triggerTracker stays QUEUED while waiting in Jenkins queue and persists across restarts', async () => {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tfd-tracker-'));
+  const storagePath = path.join(tmpDir, 'triggers.json');
+
+  try {
+    const tracker = createTriggerTracker({ storagePath });
+    let jobDetailCalls = 0;
+
+    const mockStore = {
+      getJenkinsConfig: () => ({ url: 'http://10.88.95.1:8080', username: 'u', password: 'p' })
+    };
+    const mockJenkins = {
+      async fetchQueueItem() {
+        return { id: 777, why: 'Build #50 is already in progress', executable: null };
+      },
+      async fetchJobDetail() {
+        jobDetailCalls += 1;
+        return { lastBuild: { number: 50, timestamp: Date.now() } };
+      },
+      async fetchBuildStatus() {
+        return { notFound: true };
+      }
+    };
+    tracker.bind({ store: mockStore, jenkins: mockJenkins, scheduler: { refreshJob: async () => null } });
+
+    const rec = tracker.registerTrigger({
+      jobName: 'Yocto edm-g-8mp Test',
+      alias: 'EDM-G-8MP',
+      queueId: 777,
+      preTriggerBuildNumber: 50
+    });
+
+    // Tick while still legitimately queued: must NOT attach to pre-existing build #50
+    await tracker.pollOnce();
+    assert.equal(jobDetailCalls, 0);
+    assert.equal(tracker.getTriggers()[0].state, 'QUEUED');
+    assert.equal(tracker.getTriggers()[0].buildNumber, null);
+    assert.equal(tracker.getTriggers()[0].queueWhy, 'Build #50 is already in progress');
+    tracker.stop();
+
+    // Reload a fresh tracker instance from disk and verify the active record survived
+    const reloaded = createTriggerTracker({ storagePath });
+    const list = reloaded.getTriggers();
+    assert.equal(list.length, 1);
+    assert.equal(list[0].id, rec.id);
+    assert.equal(list[0].state, 'QUEUED');
+    reloaded.stop();
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

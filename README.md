@@ -6,6 +6,8 @@
 
 ## 🌟 核心特色 (Features)
 
+- **雙視角 Jenkins View 監控**：支援依 Jenkins View 切換單視角或左右並排雙視角（預設 Debian / Yocto 並排），並於瀏覽器持久化偏好設定。
+- **AI 輔助映像檔探索與一鍵發動測試**：工具列即時監控 AI 模型狀態，每張卡片提供 `▶ Run` 按鈕，透過 SSH/SFTP 掃描當月最新映像檔、由 vLLM（Qwen3）協助篩選排序並映射 Jenkins 參數（支援檢視與覆寫），觸發後持續追蹤至測試結束（持久化於 `data/triggers.json`）並自動彈出 Robot / TestReport / Console 結果摘要。
 - **即時狀態卡片監控**：狀態文字以 `BUILDING` / `IDLE` 清楚區分是否正在執行，色條則保留最近建置結果（綠色：SUCCESS、紅色：FAILURE、琥珀色：UNSTABLE、灰色：ABORTED / DISABLED / NOT BUILT）。
 - **執行中 Console 摘要**：Build 執行時每 10 秒透過 Jenkins `progressiveText` API 漸進抓取新增 log，卡片在 `BUILDING` 下方完整換行顯示最新 Robot Framework TEST CASE，並固定保留 `PASS` / `FAIL` / `SKIP` / `NOT RUN` 結果標籤；進入 `IDLE` 後自動隱藏。
 - **最新完成測試閃爍提示**：所有卡片中「最近一筆完成」的測試，會在完成後的 **8 小時內**持續以光暈脈動閃爍，並加上「🆕 剛完成」標籤；工具列同步顯示對應的提示標籤，即使該卡片目前不在顯示中的頁面也不會錯過。
@@ -143,7 +145,17 @@ npm start
 | `GET` | `/api/jenkins/config` | 取得當前 Jenkins 連線設定 | 密碼欄位回傳遮罩 |
 | `GET` | `/api/jenkins/jobs` | 取得 Jenkins 頂層所有 Job 清單 | 供設定頁面選取 |
 | `GET` | `/api/dashboard/data` | 取得所有監控卡片的最新快取建置資料 | 以 jobName 為 key 的物件 |
-| `GET` | `/api/dashboard/state` | **前端儀表板輪詢此端點**：一次取得 cards + 建置資料 + settings + `serverTime` | 單次往返，`serverTime` 供前端校正看板機時鐘偏移 |
+| `GET` | `/api/dashboard/state` | **前端儀表板輪詢此端點**：一次取得 cards + views + 建置資料 + triggers + aiStatus + settings + `serverTime` | 單次往返，`serverTime` 供前端校正看板機時鐘偏移 |
+| `GET` | `/api/integrations/config` | 取得 AI (vLLM) 與 Image Server (SSH) 設定 | API Token 與密碼欄位回傳遮罩 |
+| `POST` | `/api/integrations/ai/test` | 測試 AI (vLLM) 伺服器連線與可用模型 | Body: `{ baseUrl, apiToken, model }` |
+| `POST` | `/api/integrations/ai/save` | 儲存 AI (vLLM) 設定並立即刷新狀態 | 清除探索快取並寫入 `data/config.json` |
+| `POST` | `/api/integrations/ssh/test` | 測試 SSH/SFTP Image Server 連線 | Body: `{ host, port, username, password, remoteBasePath }` |
+| `POST` | `/api/integrations/ssh/save` | 儲存 SSH Image Server 設定 | 清除探索快取並寫入 `data/config.json` |
+| `POST` | `/api/ai/discover-images` | 掃描遠端當月映像檔並由 AI 推薦最新與各 Kernel 版本 | Body: `{ jobName, alias, viewName, refresh }` |
+| `POST` | `/api/ai/preview-trigger` | 預覽 AI 對應的 Jenkins 建置參數 | Body: `{ jobName, selectedImage }` |
+| `POST` | `/api/ai/trigger-build` | 觸發 Jenkins 建置並啟動背景追蹤 | Body: `{ jobName, alias, selectedImage, mappedParameters?, parameterOverrides? }` |
+| `GET` | `/api/triggers` | 取得進行中與 24 小時內完成的觸發追蹤紀錄 | 持久化於 `data/triggers.json` |
+| `POST` | `/api/triggers/:id/ack` | 確認已讀完成摘要 | 避免重複彈出摘要視窗 |
 | `POST` | `/api/cards` | 新增一個監控卡片 | Body: `{ jobName }`；重複的 jobName 會回傳既有卡片 |
 | `PUT` | `/api/cards/:id` | 更新指定卡片內容（如別名） | Body: `{ alias }`；僅 `alias` 可被修改 |
 | `DELETE` | `/api/cards/:id` | 刪除指定卡片 | 需帶卡片 ID |
