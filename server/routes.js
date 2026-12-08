@@ -351,6 +351,46 @@ module.exports = function(store, jenkins, scheduler, deps = {}) {
     res.json({ success: true, trigger: updated });
   });
 
+  // Stop an in-flight AI-triggered run (cancel queue item or abort Jenkins build)
+  router.post('/triggers/:id/stop', async (req, res) => {
+    try {
+      if (typeof triggerTracker.stopTrigger !== 'function') {
+        return res.status(501).json({ error: 'Stop is not supported by this tracker' });
+      }
+      const updated = await triggerTracker.stopTrigger(req.params.id);
+      if (!updated) {
+        return res.status(404).json({ error: 'Trigger record not found' });
+      }
+      res.json({ success: true, trigger: updated });
+    } catch (err) {
+      console.error('Stop trigger error:', err);
+      res.status(502).json({ error: err.message || 'Failed to stop trigger' });
+    }
+  });
+
+  // Stop the currently building Jenkins job for a card (fallback when no tracked trigger id)
+  router.post('/jenkins/stop-build', async (req, res) => {
+    try {
+      const jobName = typeof req.body.jobName === 'string' ? req.body.jobName.trim() : '';
+      const buildNumber = req.body.buildNumber != null ? Number(req.body.buildNumber) : null;
+      if (!jobName || !Number.isFinite(buildNumber)) {
+        return res.status(400).json({ error: 'jobName and buildNumber are required' });
+      }
+      const jenkinsConfig = store.getJenkinsConfig();
+      if (!jenkinsConfig.url) {
+        return res.status(400).json({ error: 'Jenkins URL is not configured' });
+      }
+      const result = await jenkins.stopBuild(jenkinsConfig, jobName, buildNumber);
+      if (typeof scheduler.refreshJob === 'function') {
+        scheduler.refreshJob(store, jenkins, jobName).catch(() => {});
+      }
+      res.json({ success: true, ...result });
+    } catch (err) {
+      console.error('Stop Jenkins build error:', err);
+      res.status(502).json({ error: err.message || 'Failed to stop Jenkins build' });
+    }
+  });
+
   router.post('/cards', async (req, res) => {
     const jobName = typeof req.body.jobName === 'string' ? req.body.jobName.trim() : '';
     if (!jobName) {

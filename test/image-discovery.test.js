@@ -56,11 +56,10 @@ test('buildJenkinsWebPath generates paths compatible with OS_Image_Download.robo
   });
 });
 
-test('discoverImagesForCard keeps only latest current-month build per kernel', async () => {
+test('discoverImagesForCard keeps only latest 30-day success per kernel', async () => {
   imageDiscovery.clearDiscoveryCache();
 
-  // Anchor "now" inside the same month as the fixture mtimes so the month gate
-  // is deterministic regardless of when the suite is executed.
+  // Anchor "now" near the fixture mtimes so the 30-day gate is deterministic.
   const nowMs = Date.UTC(2025, 11, 8, 12, 0, 0); // 2025-12-08
 
   // Virtual SFTP directory tree simulating 10.20.30.18:/home/admin/jenkins_home/jobs
@@ -70,13 +69,13 @@ test('discoverImagesForCard keeps only latest current-month build per kernel', a
       dirEntry('yocto-walnascar_6.12.y-nightly'),
       dirEntry('debian-12_v25.06_6.6.y')
     ],
-    // 6.6.y: 404 empty, 403/402/401 current-month valid, 399 from previous month
+    // 6.6.y: 404 empty, 403/402/401 within 30 days, 350 older than 30 days
     'jenkins_home/jobs/yocto-scarthgap_6.6.y-nightly/builds': [
       dirEntry('404', 1764804000),
       dirEntry('403', 1764803000),
       dirEntry('402', 1764802000),
       dirEntry('401', 1764801000),
-      dirEntry('399', 1762000000), // Nov 2025 — outside month window
+      dirEntry('350', 1760000000), // older than 30 days
       dirEntry('lastSuccessfulBuild', 1764803000)
     ],
     'jenkins_home/jobs/yocto-scarthgap_6.6.y-nightly/builds/404/archive': [],
@@ -93,9 +92,9 @@ test('discoverImagesForCard keeps only latest current-month build per kernel', a
     'jenkins_home/jobs/yocto-scarthgap_6.6.y-nightly/builds/401/archive/build-edm-g-imx8mp-wb-hdmi': [
       fileEntry('tn-image-6.6-401.wic.bz2', 1600000000, 1764801000)
     ],
-    'jenkins_home/jobs/yocto-scarthgap_6.6.y-nightly/builds/399/archive': [dirEntry('build-edm-g-imx8mp-wb-hdmi')],
-    'jenkins_home/jobs/yocto-scarthgap_6.6.y-nightly/builds/399/archive/build-edm-g-imx8mp-wb-hdmi': [
-      fileEntry('tn-image-6.6-399.wic.bz2', 1600000000, 1762000000)
+    'jenkins_home/jobs/yocto-scarthgap_6.6.y-nightly/builds/350/archive': [dirEntry('build-edm-g-imx8mp-wb-hdmi')],
+    'jenkins_home/jobs/yocto-scarthgap_6.6.y-nightly/builds/350/archive/build-edm-g-imx8mp-wb-hdmi': [
+      fileEntry('tn-image-6.6-350.wic.bz2', 1600000000, 1760000000)
     ],
     // 6.12.y has build 12 (newest overall)
     'jenkins_home/jobs/yocto-walnascar_6.12.y-nightly/builds': [
@@ -120,6 +119,13 @@ test('discoverImagesForCard keeps only latest current-month build per kernel', a
       } else {
         cb(new Error(`ENOENT: ${remotePath}`));
       }
+    },
+    readlink(remotePath, cb) {
+      if (remotePath.endsWith('/yocto-scarthgap_6.6.y-nightly/builds/lastSuccessfulBuild')) {
+        cb(null, '403');
+      } else {
+        cb(new Error(`ENOENT link: ${remotePath}`));
+      }
     }
   };
 
@@ -135,19 +141,22 @@ test('discoverImagesForCard keeps only latest current-month build per kernel', a
   assert.equal(result.kernels[0].kernel, '6.12.y');
   assert.deepEqual(result.kernels[0].versions.map(v => v.buildId), ['12']);
   assert.equal(result.kernels[1].kernel, '6.6.y');
+  // lastSuccessfulBuild -> 403 is preferred over newer empty 404 / older 402
   assert.deepEqual(result.kernels[1].versions.map(v => v.buildId), ['403']);
   assert.equal(result.latestRecommendation.kernel, '6.12.y');
   assert.equal(result.latestRecommendation.buildId, '12');
   assert.equal(result.latestRecommendation.bmapFile, 'tn-image-6.12-12.wic.bmap');
 });
 
-test('isModifiedInCurrentMonth includes today and excludes prior months', () => {
+test('isModifiedWithinRecentWindow keeps last 30 days including today', () => {
   const nowMs = Date.UTC(2026, 11, 8, 12, 0, 0); // 2026-12-08
-  const { startMs, endMs } = imageDiscovery.getMonthWindow(nowMs);
-  assert.ok(imageDiscovery.isModifiedInCurrentMonth(startMs, nowMs));
+  const { startMs, endMs } = imageDiscovery.getRecentSuccessWindow(nowMs);
+  assert.ok(imageDiscovery.isModifiedWithinRecentWindow(startMs, nowMs));
+  assert.ok(imageDiscovery.isModifiedWithinRecentWindow(nowMs, nowMs));
+  assert.equal(imageDiscovery.isModifiedWithinRecentWindow(endMs + 1, nowMs), false);
+  assert.equal(imageDiscovery.isModifiedWithinRecentWindow(startMs - 1, nowMs), false);
+  // Compat aliases still work
   assert.ok(imageDiscovery.isModifiedInCurrentMonth(nowMs, nowMs));
-  assert.equal(imageDiscovery.isModifiedInCurrentMonth(endMs, nowMs), false);
-  assert.equal(imageDiscovery.isModifiedInCurrentMonth(startMs - 1, nowMs), false);
 });
 
 test('scorePlatformName enforces SoM match, ignores display-only hits, and normalizes underscores', () => {
@@ -170,7 +179,7 @@ test('isImageArtifact matches both Yocto and Debian _wic_<date> artifacts while 
   assert.equal(imageDiscovery.isImageArtifact('edm-g-imx8mp_debian13_v25.12_wic_20260703.md5sum'), false);
 });
 
-test('discoverImagesForCard falls back to latest prior-month release when current month has no builds', async () => {
+test('discoverImagesForCard falls back to latest older release when nothing is within 30 days', async () => {
   imageDiscovery.clearDiscoveryCache();
   const nowMs = Date.UTC(2026, 11, 8, 12, 0, 0); // 2026-12-08
   const juneSec = Math.floor(Date.UTC(2026, 5, 15, 8, 0, 0) / 1000);

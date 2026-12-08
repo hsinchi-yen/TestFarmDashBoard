@@ -310,6 +310,60 @@ function createTriggerTracker(options = {}) {
     return record;
   }
 
+  async function stopTrigger(id) {
+    if (!boundDeps) {
+      throw new Error('Trigger tracker is not bound');
+    }
+    const record = triggers.get(id);
+    if (!record) return null;
+    if (!ACTIVE_STATES.has(record.state)) {
+      return record;
+    }
+
+    const { store, jenkins, scheduler } = boundDeps;
+    const jenkinsConfig = store.getJenkinsConfig();
+    if (!jenkinsConfig || !jenkinsConfig.url) {
+      throw new Error('Jenkins URL is not configured');
+    }
+
+    if (record.state === 'QUEUED' && record.queueId && typeof jenkins.cancelQueueItem === 'function') {
+      await jenkins.cancelQueueItem(jenkinsConfig, record.queueId);
+      record.state = 'COMPLETED';
+      record.completedAt = Date.now();
+      record.summary = {
+        buildNumber: null,
+        result: 'ABORTED',
+        duration: 0,
+        total: 0,
+        passed: 0,
+        failed: 0,
+        skipped: 0,
+        failedCases: [],
+        source: 'user-stop-queue'
+      };
+      persist();
+      return record;
+    }
+
+    if (record.buildNumber && typeof jenkins.stopBuild === 'function') {
+      await jenkins.stopBuild(jenkinsConfig, record.jobName, record.buildNumber);
+      // Leave state as BUILDING briefly so the next poll can observe ABORTED and
+      // fetch the final summary; mark a soft-stop hint for the UI immediately.
+      record.stopRequestedAt = Date.now();
+      if (scheduler && typeof scheduler.refreshJob === 'function') {
+        scheduler.refreshJob(store, jenkins, record.jobName).catch(() => {});
+      }
+      persist();
+      // Force one poll soon so ABORTED shows up without waiting a full interval.
+      setTimeout(() => {
+        pollOnce().catch(() => {});
+      }, 1500);
+      return record;
+    }
+
+    throw new Error(`Cannot stop trigger ${id}: no queue item or build number yet`);
+  }
+
   function stop() {
     if (intervalId) {
       clearInterval(intervalId);
@@ -325,6 +379,7 @@ function createTriggerTracker(options = {}) {
     pollOnce,
     getTriggers,
     acknowledgeTrigger,
+    stopTrigger,
     stop
   };
 }

@@ -982,6 +982,26 @@ body {
   outline-offset: 2px;
 }
 
+.card__trigger-btn--stop {
+  border-color: var(--color-failure);
+  background-color: var(--color-failure);
+  box-shadow: 0 2px 6px color-mix(in srgb, var(--color-failure) 40%, transparent);
+}
+
+.card__trigger-btn--stop:hover {
+  background-color: var(--color-danger-hover, var(--color-failure));
+  border-color: var(--color-danger-hover, var(--color-failure));
+  box-shadow: 0 4px 12px color-mix(in srgb, var(--color-failure) 50%, transparent);
+}
+
+.card__trigger-btn--busy,
+.card__trigger-btn:disabled {
+  opacity: 0.7;
+  cursor: wait;
+  transform: none;
+  box-shadow: none;
+}
+
 .grid-4x4 .card__trigger-btn {
   padding: 4px 12px;
   font-size: 0.8125rem;

@@ -827,10 +827,102 @@ function createCardNode(card, paneKey) {
 
   node.triggerBtn.addEventListener('click', (e) => {
     e.stopPropagation();
-    openTriggerModal(node.cardRef, getPaneViewName(node.paneKey));
+    onCardTriggerButtonClick(node);
   });
 
   return node;
+}
+
+function setCardTriggerButton(node, mode, meta = {}) {
+  if (!node || !node.triggerBtn) return;
+  node.triggerBtn.classList.remove('card__trigger-btn--stop', 'card__trigger-btn--busy');
+  node.triggerBtn.disabled = false;
+  node.triggerMode = mode;
+
+  if (mode === 'stop') {
+    node.triggerBtn.classList.add('card__trigger-btn--stop');
+    node.triggerBtn.textContent = '⏹ Stop';
+    node.triggerBtn.title = meta.title || 'Stop the running test';
+    return;
+  }
+
+  if (mode === 'stopping') {
+    node.triggerBtn.classList.add('card__trigger-btn--busy');
+    node.triggerBtn.disabled = true;
+    node.triggerBtn.textContent = 'Stopping…';
+    node.triggerBtn.title = 'Stopping the running test';
+    return;
+  }
+
+  node.triggerBtn.textContent = '▶ Run';
+  node.triggerBtn.title = 'Discover image with AI & run test';
+}
+
+async function onCardTriggerButtonClick(node) {
+  const card = node.cardRef;
+  if (!card) return;
+
+  if (node.triggerMode === 'stop') {
+    await stopCardTest(node, card);
+    return;
+  }
+
+  openTriggerModal(card, getPaneViewName(node.paneKey));
+}
+
+async function stopCardTest(node, card) {
+  const activeRun = getActiveTriggerForJob(card.jobName);
+  setCardTriggerButton(node, 'stopping');
+
+  try {
+    if (activeRun && activeRun.id) {
+      const res = await fetch(`/api/triggers/${encodeURIComponent(activeRun.id)}/stop`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' }
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      showToast(`Stopping ${card.alias || card.jobName}…`, 'success');
+    } else if (card.lastBuild && card.lastBuild.building && card.lastBuild.number) {
+      const res = await fetch('/api/jenkins/stop-build', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          jobName: card.jobName,
+          buildNumber: card.lastBuild.number
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      showToast(`Stopping build #${card.lastBuild.number}…`, 'success');
+    } else {
+      showToast('No running test to stop', 'error');
+      setCardTriggerButton(node, 'run');
+      return;
+    }
+
+    await fetchDashboardData();
+  } catch (err) {
+    console.error('Stop test failed:', err);
+    showToast(`Stop failed: ${err.message}`, 'error');
+    updateCardTriggerButtonState(node, card);
+  }
+}
+
+function updateCardTriggerButtonState(node, card) {
+  const activeRun = getActiveTriggerForJob(card.jobName);
+  const jenkinsBuilding = isBuildRunning(card);
+  if (activeRun || jenkinsBuilding) {
+    setCardTriggerButton(node, 'stop', {
+      title: activeRun
+        ? (activeRun.state === 'QUEUED'
+          ? 'Cancel queued AI test'
+          : `Stop running AI test${activeRun.buildNumber ? ' #' + activeRun.buildNumber : ''}`)
+        : `Stop Jenkins build #${card.lastBuild.number}`
+    });
+  } else {
+    setCardTriggerButton(node, 'run');
+  }
 }
 
 function updateCardNode(node, card, paneKey) {
@@ -863,10 +955,16 @@ function updateCardNode(node, card, paneKey) {
       node.triggerBadge,
       activeRun.state === 'QUEUED'
         ? '🤖 Queued'
-        : `🤖 Running #${activeRun.buildNumber || ''}`
+        : (activeRun.stopRequestedAt
+          ? `⏹ Stopping #${activeRun.buildNumber || ''}`
+          : `🤖 Running #${activeRun.buildNumber || ''}`)
     );
   } else {
     node.triggerBadge.hidden = true;
+  }
+
+  if (node.triggerMode !== 'stopping') {
+    updateCardTriggerButtonState(node, card);
   }
 
   const consoleStatus = isBuildRunning(card) && card.consoleStatus;

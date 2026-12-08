@@ -447,6 +447,73 @@ async function fetchQueueItem(jenkinsConfig, queueId) {
   return response.json();
 }
 
+async function withJenkinsCrumbHeaders(jenkinsConfig, extraHeaders = {}) {
+  const crumb = await fetchCrumb(jenkinsConfig);
+  const headers = { ...extraHeaders };
+  if (crumb) {
+    headers[crumb.field] = crumb.crumb;
+    if (crumb.cookie) {
+      headers.Cookie = crumb.cookie;
+    }
+  }
+  return headers;
+}
+
+async function cancelQueueItem(jenkinsConfig, queueId) {
+  const { username, password } = jenkinsConfig;
+  const base = normalizeUrl(jenkinsConfig.url);
+  if (!base || !queueId) {
+    throw new Error('Jenkins URL and queueId are required');
+  }
+
+  const headers = await withJenkinsCrumbHeaders(jenkinsConfig);
+  const response = await jenkinsFetch(
+    `${base}/queue/cancelItem?id=${encodeURIComponent(queueId)}`,
+    username,
+    password,
+    { method: 'POST', headers }
+  );
+
+  if (!response.ok && response.status !== 404 && response.status !== 302) {
+    const bodyText = await response.text().catch(() => '');
+    throw new Error(
+      `Failed to cancel queue item ${queueId} (HTTP ${response.status})${bodyText ? `: ${bodyText.slice(0, 200)}` : ''}`
+    );
+  }
+
+  return { cancelled: true, queueId: Number(queueId) };
+}
+
+async function stopBuild(jenkinsConfig, jobName, buildNumber) {
+  const { username, password } = jenkinsConfig;
+  const base = normalizeUrl(jenkinsConfig.url);
+  if (!base || !jobName || !buildNumber) {
+    throw new Error('Jenkins URL, jobName, and buildNumber are required');
+  }
+
+  const encodedJobName = encodeURIComponent(jobName);
+  const headers = await withJenkinsCrumbHeaders(jenkinsConfig);
+  const response = await jenkinsFetch(
+    `${base}/job/${encodedJobName}/${encodeURIComponent(buildNumber)}/stop`,
+    username,
+    password,
+    { method: 'POST', headers }
+  );
+
+  if (!response.ok && response.status !== 302 && response.status !== 303) {
+    const bodyText = await response.text().catch(() => '');
+    throw new Error(
+      `Failed to stop build "${jobName}" #${buildNumber} (HTTP ${response.status})${bodyText ? `: ${bodyText.slice(0, 200)}` : ''}`
+    );
+  }
+
+  return {
+    stopped: true,
+    jobName,
+    buildNumber: Number(buildNumber)
+  };
+}
+
 async function fetchBuildStatus(jenkinsConfig, jobName, buildNumber) {
   const { username, password } = jenkinsConfig;
   const base = normalizeUrl(jenkinsConfig.url);
@@ -684,6 +751,8 @@ module.exports = {
   fetchCrumb,
   triggerJobBuild,
   fetchQueueItem,
+  cancelQueueItem,
+  stopBuild,
   fetchBuildStatus,
   fetchBuildSummary,
   parseRobotSummaryFromConsole,

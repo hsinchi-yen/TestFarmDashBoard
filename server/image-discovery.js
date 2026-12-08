@@ -3,9 +3,9 @@ const aiClient = require('./ai-client');
 
 const SSH_TIMEOUT_MS = 15000;
 const DISCOVERY_CACHE_TTL_MS = 2 * 60 * 1000;
-// Keep the SSH walk shallow: only the newest few build dirs, and stop after the
-// first valid image for each job. Combined with the current-month gate this cuts
-// discovery latency dramatically versus scanning 20 builds x top-3 artifacts.
+// Prefer Jenkins lastSuccessful (and other recent successes) from the last 30
+// days, then keep only the newest valid image per OS job / kernel.
+const RECENT_SUCCESS_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
 const MAX_BUILDS_PER_JOB_TO_SCAN = 8;
 const MAX_FALLBACK_BUILDS_PER_JOB = 3;
 const MAX_VALID_BUILDS_PER_JOB = 1;
@@ -94,6 +94,24 @@ function sftpReaddir(sftp, remotePath) {
       resolve(Array.isArray(list) ? list : []);
     });
   });
+}
+
+function sftpReadlink(sftp, remotePath) {
+  return new Promise((resolve) => {
+    if (!sftp || typeof sftp.readlink !== 'function') return resolve(null);
+    sftp.readlink(remotePath, (err, target) => {
+      if (err || !target) return resolve(null);
+      resolve(String(target));
+    });
+  });
+}
+
+function resolveSymlinkBuildId(linkTarget) {
+  if (!linkTarget) return null;
+  const normalized = String(linkTarget).replace(/\\/g, '/');
+  const parts = normalized.split('/').filter(Boolean);
+  const last = parts[parts.length - 1] || '';
+  return /^\d+$/.test(last) ? last : null;
 }
 
 function withSftpSession(imageServerConfig, fn) {
@@ -268,18 +286,41 @@ async function findArtifactsUnderDir(sftp, baseArchiveDir, relPath, depth = 0) {
   return results;
 }
 
+function getRecentSuccessWindow(nowMs = Date.now(), windowMs = RECENT_SUCCESS_WINDOW_MS) {
+  const endMs = nowMs;
+  const startMs = Math.max(0, endMs - windowMs);
+  return { startMs, endMs };
+}
+
+function isModifiedWithinRecentWindow(mtimeMs, nowMs = Date.now(), windowMs = RECENT_SUCCESS_WINDOW_MS) {
+  if (!mtimeMs) return false;
+  const { startMs, endMs } = getRecentSuccessWindow(nowMs, windowMs);
+  return mtimeMs >= startMs && mtimeMs <= endMs;
+}
+
+// Backward-compatible aliases used by older tests / callers.
 function getMonthWindow(nowMs = Date.now()) {
-  const now = new Date(nowMs);
-  const start = new Date(now.getFullYear(), now.getMonth(), 1);
-  // Exclusive end = first moment of next month, so "today" is included.
-  const end = new Date(now.getFullYear(), now.getMonth() + 1, 1);
-  return { startMs: start.getTime(), endMs: end.getTime() };
+  return getRecentSuccessWindow(nowMs, RECENT_SUCCESS_WINDOW_MS);
 }
 
 function isModifiedInCurrentMonth(mtimeMs, nowMs = Date.now()) {
-  if (!mtimeMs) return false;
-  const { startMs, endMs } = getMonthWindow(nowMs);
-  return mtimeMs >= startMs && mtimeMs < endMs;
+  return isModifiedWithinRecentWindow(mtimeMs, nowMs, RECENT_SUCCESS_WINDOW_MS);
+}
+
+async function resolveLastSuccessfulBuildId(sftp, buildsRoot, entries) {
+  const hasPermalink = (entries || []).some(
+    e => e && String(e.filename) === 'lastSuccessfulBuild'
+  );
+  if (!hasPermalink) return null;
+
+  const linkPath = path.posix.join(buildsRoot, 'lastSuccessfulBuild');
+  const target = await sftpReadlink(sftp, linkPath);
+  const fromLink = resolveSymlinkBuildId(target);
+  if (fromLink) return fromLink;
+
+  // Some SFTP servers expose the permalink as a plain directory copy of the
+  // successful build. Infer the numeric id from sibling mtime matches later.
+  return 'lastSuccessfulBuild';
 }
 
 async function scanJobBuildsForBoard(sftp, remoteBasePath, matchedJob, boardKeywords, options = {}) {
@@ -292,27 +333,52 @@ async function scanJobBuildsForBoard(sftp, remoteBasePath, matchedJob, boardKeyw
   }
 
   const nowMs = options.nowMs != null ? options.nowMs : Date.now();
-  const restrictToCurrentMonth = options.restrictToCurrentMonth !== false;
+  const restrictToRecentWindow = options.restrictToRecentWindow !== false
+    && options.restrictToCurrentMonth !== false;
   const maxBuildsToScan = Number.isInteger(options.maxBuildsToScan) && options.maxBuildsToScan > 0
     ? options.maxBuildsToScan
     : MAX_BUILDS_PER_JOB_TO_SCAN;
-  // Gate on build-directory mtime before opening archives — that is the main
-  // query-time win. Only keep current-calendar-month builds, newest first,
-  // unless running the bounded fallback for periodic-release jobs (e.g. Debian).
+  const lastSuccessfulBuildId = await resolveLastSuccessfulBuildId(sftp, buildsRoot, entries);
+
+  // Prefer Jenkins lastSuccessfulBuild within the recent window, then other
+  // recent numeric builds sorted by date/build number (newest first).
   const numericBuilds = entries
     .filter(e => isDirectoryEntry(e) && /^\d+$/.test(e.filename))
     .map(e => ({
       buildId: e.filename,
       buildNum: Number(e.filename),
-      mtimeMs: ((e.attrs && e.attrs.mtime) || 0) * 1000
+      mtimeMs: ((e.attrs && e.attrs.mtime) || 0) * 1000,
+      isLastSuccessful: lastSuccessfulBuildId === e.filename
     }))
-    .filter(b => !restrictToCurrentMonth || isModifiedInCurrentMonth(b.mtimeMs, nowMs))
-    .sort((a, b) => b.buildNum - a.buildNum)
+    .filter(b => !restrictToRecentWindow || isModifiedWithinRecentWindow(b.mtimeMs, nowMs)
+      || (b.isLastSuccessful && isModifiedWithinRecentWindow(b.mtimeMs, nowMs)))
+    .sort((a, b) => {
+      if (a.isLastSuccessful !== b.isLastSuccessful) {
+        return a.isLastSuccessful ? -1 : 1;
+      }
+      if ((b.mtimeMs || 0) !== (a.mtimeMs || 0)) {
+        return (b.mtimeMs || 0) - (a.mtimeMs || 0);
+      }
+      return b.buildNum - a.buildNum;
+    })
     .slice(0, maxBuildsToScan);
+
+  // If lastSuccessfulBuild is a non-numeric permalink dir, try it first when recent.
+  if (lastSuccessfulBuildId === 'lastSuccessfulBuild') {
+    const permalinkEntry = entries.find(e => e && e.filename === 'lastSuccessfulBuild');
+    const permalinkMtime = ((permalinkEntry && permalinkEntry.attrs && permalinkEntry.attrs.mtime) || 0) * 1000;
+    if (!restrictToRecentWindow || isModifiedWithinRecentWindow(permalinkMtime, nowMs)) {
+      numericBuilds.unshift({
+        buildId: 'lastSuccessfulBuild',
+        buildNum: Number.MAX_SAFE_INTEGER,
+        mtimeMs: permalinkMtime,
+        isLastSuccessful: true
+      });
+    }
+  }
 
   const candidates = [];
   let validBuildCount = 0;
-
   const primarySomKeywords = options.primarySomKeywords || [];
 
   for (const build of numericBuilds) {
@@ -342,18 +408,22 @@ async function scanJobBuildsForBoard(sftp, remoteBasePath, matchedJob, boardKeyw
       const found = await findArtifactsUnderDir(sftp, archiveDir, platform.name, 0);
       for (const artifact of found) {
         buildFoundArtifact = true;
+        // Prefer a real numeric build id in Jenkins paths when permalink resolved.
+        const pathBuildId = /^\d+$/.test(build.buildId)
+          ? build.buildId
+          : (resolveSymlinkBuildId(build.buildId) || build.buildId);
         const jenkinsWebPath = buildJenkinsWebPath(
           matchedJob.jobDir,
-          build.buildId,
+          pathBuildId,
           artifact.archiveRelDir
         );
         const modifiedMs = artifact.modifiedMs || build.mtimeMs;
         candidates.push({
-          candidateId: `${matchedJob.jobDir}::${build.buildId}::${artifact.archiveRelDir}`,
+          candidateId: `${matchedJob.jobDir}::${pathBuildId}::${artifact.archiveRelDir}`,
           osJobDir: matchedJob.jobDir,
           kernel: matchedJob.kernel || aiClient.extractKernelFromName(matchedJob.jobDir),
           osRelease: matchedJob.osRelease || matchedJob.jobDir,
-          buildId: build.buildId,
+          buildId: pathBuildId,
           platformDir: platform.name,
           archivePath: `archive/${platform.name}`,
           archiveRelDir: artifact.archiveRelDir,
@@ -363,7 +433,8 @@ async function scanJobBuildsForBoard(sftp, remoteBasePath, matchedJob, boardKeyw
           modifiedMs,
           modifiedAt: modifiedMs ? new Date(modifiedMs).toISOString() : null,
           jenkinsWebPath,
-          matchScore: platform.score
+          matchScore: platform.score + (build.isLastSuccessful ? 5 : 0),
+          fromLastSuccessful: Boolean(build.isLastSuccessful)
         });
       }
     }
@@ -409,12 +480,12 @@ async function discoverImagesForCard(imageServerConfig, aiConfig, cardContext, o
     : aiClient.extractPrimarySomKeywords(cardContext);
 
   // Step 3: Scan matched job directories concurrently over a fresh SFTP session.
-  // Prefer current-month builds for speed; if zero candidates exist in the
-  // current month (e.g. periodic Debian releases or start of month), fall back
-  // to the latest few builds per matched job so the board remains runnable.
+  // Prefer Jenkins lastSuccessful / recent successes from the last 30 days.
+  // If none exist (periodic Debian releases older than 30 days), fall back to
+  // the latest few builds so the board remains runnable.
   const allCandidates = matchPlan.matchedJobDirs.length
     ? await sessionRunner(imageServerConfig, async (sftp) => {
-        const currentMonthLists = await mapWithConcurrency(
+        const recentLists = await mapWithConcurrency(
           matchPlan.matchedJobDirs,
           MAX_CONCURRENT_JOB_SCANS,
           (matchedJob) => scanJobBuildsForBoard(
@@ -422,12 +493,12 @@ async function discoverImagesForCard(imageServerConfig, aiConfig, cardContext, o
             basePath,
             matchedJob,
             matchPlan.boardKeywords,
-            { nowMs, primarySomKeywords, restrictToCurrentMonth: true }
+            { nowMs, primarySomKeywords, restrictToRecentWindow: true }
           )
         );
-        const currentMonthCandidates = currentMonthLists.flat();
-        if (currentMonthCandidates.length > 0) {
-          return currentMonthCandidates;
+        const recentCandidates = recentLists.flat();
+        if (recentCandidates.length > 0) {
+          return recentCandidates;
         }
         const fallbackLists = await mapWithConcurrency(
           matchPlan.matchedJobDirs,
@@ -440,7 +511,7 @@ async function discoverImagesForCard(imageServerConfig, aiConfig, cardContext, o
             {
               nowMs,
               primarySomKeywords,
-              restrictToCurrentMonth: false,
+              restrictToRecentWindow: false,
               maxBuildsToScan: MAX_FALLBACK_BUILDS_PER_JOB
             }
           )
@@ -482,6 +553,9 @@ module.exports = {
   buildJenkinsWebPath,
   parseJenkinsWebPath,
   scorePlatformName,
+  RECENT_SUCCESS_WINDOW_MS,
+  getRecentSuccessWindow,
+  isModifiedWithinRecentWindow,
   getMonthWindow,
   isModifiedInCurrentMonth,
   testSshConnection,
