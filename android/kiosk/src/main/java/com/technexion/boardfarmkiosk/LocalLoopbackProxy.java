@@ -8,7 +8,6 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.BindException;
 import java.net.InetAddress;
-import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.Charset;
@@ -24,6 +23,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * <p>Each plain-HTTP exchange forces {@code Connection: close} and forwards a
  * framed response (Content-Length / chunked) so keep-alive upstream sockets
  * cannot stall the WebView. WebSocket upgrades stay bidirectional.
+ *
+ * <p>Fail closed on {@link BindException}: never treat an unknown process bound to
+ * {@code 127.0.0.1:9120} as this proxy (that would hand Hermes cookies / mic to a
+ * foreign listener).
  */
 final class LocalLoopbackProxy {
     private static final String TAG = "BoardfarmLoopback";
@@ -32,6 +35,8 @@ final class LocalLoopbackProxy {
 
     private static final AtomicBoolean started = new AtomicBoolean(false);
     private static volatile CountDownLatch ready = new CountDownLatch(1);
+    /** True only after this process successfully bound and is accepting. */
+    private static volatile boolean listening = false;
     private static volatile String upstreamHost = "10.20.30.205";
     private static volatile int upstreamPort = 9120;
 
@@ -42,9 +47,20 @@ final class LocalLoopbackProxy {
         return "http://127.0.0.1:" + PORT;
     }
 
+    static boolean isListening() {
+        return listening;
+    }
+
+    /**
+     * Waits until the start attempt finishes. Returns true only if <em>this</em>
+     * process owns the loopback listener.
+     */
     static boolean awaitReady(long timeoutMs) {
         try {
-            return ready.await(timeoutMs, TimeUnit.MILLISECONDS);
+            if (!ready.await(timeoutMs, TimeUnit.MILLISECONDS)) {
+                return false;
+            }
+            return listening;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             return false;
@@ -54,9 +70,13 @@ final class LocalLoopbackProxy {
     static void start(String host, int port) {
         upstreamHost = host;
         upstreamPort = port;
+        if (listening) {
+            return;
+        }
         if (!started.compareAndSet(false, true)) {
             return;
         }
+        listening = false;
         ready = new CountDownLatch(1);
         Thread t = new Thread(new Runnable() {
             @Override
@@ -65,6 +85,7 @@ final class LocalLoopbackProxy {
                     serve();
                 } catch (Exception e) {
                     Log.e(TAG, "loopback proxy failed", e);
+                    listening = false;
                     started.set(false);
                     ready.countDown();
                 }
@@ -79,14 +100,15 @@ final class LocalLoopbackProxy {
         try {
             server = new ServerSocket(PORT, 128, InetAddress.getByName("127.0.0.1"));
         } catch (BindException e) {
-            // Companion Hermes APK may start while Boardfarm kiosk already owns :9120.
-            if (loopbackAlreadyServing()) {
-                Log.i(TAG, "port " + PORT + " already in use; reusing existing loopback proxy");
-                ready.countDown();
-                return;
-            }
-            throw e;
+            // Fail closed: another UID may own :9120. Do not probe-and-trust it.
+            Log.e(TAG, "bind failed on " + localOrigin()
+                    + " — refusing to use a foreign listener (EADDRINUSE)");
+            listening = false;
+            started.set(false);
+            ready.countDown();
+            return;
         }
+        listening = true;
         Log.i(TAG, "listening on " + localOrigin() + " -> " + upstreamHost + ":" + upstreamPort);
         ready.countDown();
         while (true) {
@@ -99,18 +121,6 @@ final class LocalLoopbackProxy {
             }, "bf-loopback-conn");
             worker.setDaemon(true);
             worker.start();
-        }
-    }
-
-    private static boolean loopbackAlreadyServing() {
-        Socket probe = new Socket();
-        try {
-            probe.connect(new InetSocketAddress("127.0.0.1", PORT), 500);
-            return true;
-        } catch (IOException e) {
-            return false;
-        } finally {
-            closeQuietly(probe);
         }
     }
 

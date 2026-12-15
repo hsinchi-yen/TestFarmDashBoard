@@ -49,7 +49,7 @@ public class KioskActivity extends Activity {
     private static final String HERMES_LAN_HOST = "10.20.30.205";
     private static final int HERMES_LAN_PORT = 9120;
     private static final String HERMES_USER = "admin";
-    // Provision on the board via /data/local/tmp/hermes-pass; do not commit real passwords.
+    // Provision via app filesDir/hermes-pass (or root-only staging + su cat). Do not commit.
     private static final String HERMES_PASS = "";
     private static final long LOAD_WATCHDOG_MS = 15000L;
     private static final long PROXY_READY_MS = 3000L;
@@ -312,7 +312,7 @@ public class KioskActivity extends Activity {
             status.setText("Signing in to Hermes");
             LocalLoopbackProxy.start(HERMES_LAN_HOST, HERMES_LAN_PORT);
             final String hermesTarget = HERMES_URL;
-            final String hermesPass = HermesAutoLogin.resolvePassword(HERMES_PASS);
+            final String hermesPass = HermesAutoLogin.resolvePassword(this, HERMES_PASS);
             final int loadGen = ++hermesLoadGen;
             HermesAutoLogin.signInAsync(HERMES_LAN_HOST, HERMES_LAN_PORT, HERMES_USER, hermesPass,
                     new HermesAutoLogin.Callback() {
@@ -321,8 +321,16 @@ public class KioskActivity extends Activity {
                             if (isFinishing() || !"hermes".equals(activeAppId) || loadGen != hermesLoadGen) {
                                 return;
                             }
-                            if (!LocalLoopbackProxy.awaitReady(PROXY_READY_MS)) {
-                                android.util.Log.w("BoardfarmKiosk", "loopback proxy not ready");
+                            if (!LocalLoopbackProxy.awaitReady(PROXY_READY_MS)
+                                    || !LocalLoopbackProxy.isListening()) {
+                                android.util.Log.e("BoardfarmKiosk",
+                                        "loopback proxy not owned by this process — not loading "
+                                                + hermesTarget);
+                                webViewStarted = false;
+                                mainFrameFailed = true;
+                                status.setVisibility(View.VISIBLE);
+                                status.setText("Hermes loopback unavailable");
+                                return;
                             }
                             activeUrl = hermesTarget;
                             hermesLoginAttempted = signedIn;
@@ -568,7 +576,7 @@ public class KioskActivity extends Activity {
                         + "var f=document.querySelector('form.provider-form[data-provider=basic]');"
                         + "if(!u||!p||!f){return 'no-form';}"
                         + "u.value=" + jsString(HERMES_USER) + ";"
-                        + "p.value=" + jsString(HermesAutoLogin.resolvePassword(HERMES_PASS)) + ";"
+                        + "p.value=" + jsString(HermesAutoLogin.resolvePassword(KioskActivity.this, HERMES_PASS)) + ";"
                         + "u.dispatchEvent(new Event('input',{bubbles:true}));"
                         + "p.dispatchEvent(new Event('input',{bubbles:true}));"
                         + "f.dispatchEvent(new Event('submit',{cancelable:true,bubbles:true}));"

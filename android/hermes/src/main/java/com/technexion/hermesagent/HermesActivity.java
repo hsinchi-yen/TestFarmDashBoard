@@ -39,7 +39,7 @@ import java.io.ByteArrayInputStream;
 public class HermesActivity extends Activity {
     /** Lab credentials supplied for the Hermes Agent portal. */
     private static final String LOGIN_USER = "admin";
-    // Provision on the board; do not commit real passwords.
+    // Provision via app filesDir/hermes-pass (or root-only staging + su cat). Do not commit.
     private static final String LOGIN_PASS = "";
     private static final long LOAD_WATCHDOG_MS = 15000L;
 
@@ -322,7 +322,7 @@ public class HermesActivity extends Activity {
         status.setVisibility(View.VISIBLE);
         status.setText("Signing in to Hermes");
         LocalLoopbackProxy.start(activeHost, HostReachHelper.PORT);
-        final String pass = HermesAutoLogin.resolvePassword(LOGIN_PASS);
+        final String pass = HermesAutoLogin.resolvePassword(this, LOGIN_PASS);
         final int loadGen = ++hermesLoadGen;
         // Prefer API login + cookies so the first paint is already authenticated.
         HermesAutoLogin.signInAsync(activeHost, HostReachHelper.PORT, LOGIN_USER, pass,
@@ -332,8 +332,15 @@ public class HermesActivity extends Activity {
                         if (isFinishing() || loadGen != hermesLoadGen) {
                             return;
                         }
-                        if (!LocalLoopbackProxy.awaitReady(3000L)) {
-                            android.util.Log.w("HermesAgent", "loopback proxy not ready");
+                        if (!LocalLoopbackProxy.awaitReady(3000L)
+                                || !LocalLoopbackProxy.isListening()) {
+                            android.util.Log.e("HermesAgent",
+                                    "loopback proxy not owned by this process — not loading");
+                            webViewStarted = false;
+                            mainFrameFailed = true;
+                            status.setVisibility(View.VISIBLE);
+                            status.setText("Hermes loopback unavailable");
+                            return;
                         }
                         loginAttempted = signedIn;
                         status.setText(signedIn ? "Loading Hermes" : "Loading " + currentAppLabel());
@@ -437,7 +444,7 @@ public class HermesActivity extends Activity {
                         + "var f=document.querySelector('form.provider-form[data-provider=basic]');"
                         + "if(!u||!p||!f){return 'no-form';}"
                         + "u.value=" + jsString(LOGIN_USER) + ";"
-                        + "p.value=" + jsString(HermesAutoLogin.resolvePassword(LOGIN_PASS)) + ";"
+                        + "p.value=" + jsString(HermesAutoLogin.resolvePassword(HermesActivity.this, LOGIN_PASS)) + ";"
                         + "u.dispatchEvent(new Event('input',{bubbles:true}));"
                         + "p.dispatchEvent(new Event('input',{bubbles:true}));"
                         + "fetch('/auth/password-login',{method:'POST',headers:{'Content-Type':'application/json'},"

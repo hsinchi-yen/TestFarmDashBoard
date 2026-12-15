@@ -1,5 +1,6 @@
 package com.technexion.boardfarmkiosk;
 
+import android.content.Context;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
@@ -10,6 +11,7 @@ import org.json.JSONObject;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
@@ -22,7 +24,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 final class HermesAutoLogin {
     private static final String TAG = "HermesAutoLogin";
-    private static final String PASS_FILE = "/data/local/tmp/hermes-pass";
+    /** Optional root-only staging path; read only via {@code su 0 cat}, never chmod 644. */
+    private static final String STAGING_PASS_FILE = "/data/local/tmp/hermes-pass";
+    private static final String PRIVATE_PASS_NAME = "hermes-pass";
     private static final Handler main = new Handler(Looper.getMainLooper());
     private static final Object LOCK = new Object();
     private static final AtomicBoolean inFlight = new AtomicBoolean(false);
@@ -37,31 +41,40 @@ final class HermesAutoLogin {
     }
 
     /**
-     * Prefer compile-time value; otherwise read device-local password file (not in git).
-     * File must be readable by the app UID — prefer mode {@code 644} under
-     * {@code /data/local/tmp}. Mode {@code 600} owned by root fails direct open; we then
-     * try {@code su 0 cat}.
+     * Prefer compile-time value; else app-private {@code files/hermes-pass}; else
+     * root-only staging via {@code su 0 cat /data/local/tmp/hermes-pass} (do not make
+     * that staging file world-readable). Successful staging reads are copied into
+     * app-private storage for later launches.
      */
-    static String resolvePassword(String compiled) {
+    static String resolvePassword(Context context, String compiled) {
         if (compiled != null && compiled.length() > 0) {
             return compiled;
         }
-        String direct = readPassFileDirect();
-        if (direct != null && direct.length() > 0) {
-            return direct;
+        if (context != null) {
+            String priv = readFile(privatePassFile(context));
+            if (priv != null && priv.length() > 0) {
+                return priv;
+            }
         }
-        String viaSu = readPassFileViaSu();
-        if (viaSu != null && viaSu.length() > 0) {
-            return viaSu;
+        String staged = readPassFileViaSu();
+        if (staged != null && staged.length() > 0) {
+            if (context != null) {
+                writePrivatePass(context, staged);
+            }
+            return staged;
         }
-        Log.w(TAG, "pass file missing/unreadable (need " + PASS_FILE + " mode 644)");
+        Log.w(TAG, "no password: put hermes-pass in app filesDir or root-only "
+                + STAGING_PASS_FILE + " (su cat; not world-readable)");
         return "";
     }
 
-    private static String readPassFileDirect() {
+    private static File privatePassFile(Context context) {
+        return new File(context.getApplicationContext().getFilesDir(), PRIVATE_PASS_NAME);
+    }
+
+    private static String readFile(File file) {
         try {
-            File file = new File(PASS_FILE);
-            if (!file.isFile()) {
+            if (file == null || !file.isFile()) {
                 return "";
             }
             FileInputStream in = new FileInputStream(file);
@@ -76,15 +89,38 @@ final class HermesAutoLogin {
                 in.close();
             }
         } catch (Exception e) {
-            Log.w(TAG, "pass file direct open failed: " + e.getMessage());
+            Log.w(TAG, "private pass read failed: " + e.getMessage());
             return "";
+        }
+    }
+
+    private static void writePrivatePass(Context context, String pass) {
+        try {
+            File out = privatePassFile(context);
+            FileOutputStream fos = new FileOutputStream(out);
+            try {
+                fos.write(pass.getBytes(StandardCharsets.UTF_8));
+            } finally {
+                fos.close();
+            }
+            // App-private file; best-effort owner-only mode.
+            //noinspection ResultOfMethodCallIgnored
+            out.setReadable(false, false);
+            //noinspection ResultOfMethodCallIgnored
+            out.setWritable(false, false);
+            //noinspection ResultOfMethodCallIgnored
+            out.setReadable(true, true);
+            //noinspection ResultOfMethodCallIgnored
+            out.setWritable(true, true);
+        } catch (Exception e) {
+            Log.w(TAG, "private pass write failed: " + e.getMessage());
         }
     }
 
     private static String readPassFileViaSu() {
         Process p = null;
         try {
-            p = Runtime.getRuntime().exec(new String[]{"su", "0", "cat", PASS_FILE});
+            p = Runtime.getRuntime().exec(new String[]{"su", "0", "cat", STAGING_PASS_FILE});
             InputStream in = p.getInputStream();
             byte[] buf = new byte[512];
             int n = in.read(buf);
@@ -94,7 +130,7 @@ final class HermesAutoLogin {
             }
             return new String(buf, 0, n, StandardCharsets.UTF_8).trim();
         } catch (Exception e) {
-            Log.w(TAG, "pass file su cat failed: " + e.getMessage());
+            Log.w(TAG, "staging pass su cat failed: " + e.getMessage());
             return "";
         } finally {
             if (p != null) {
@@ -123,7 +159,7 @@ final class HermesAutoLogin {
                 boolean ok = false;
                 try {
                     if (pass == null || pass.length() == 0) {
-                        Log.w(TAG, "no password provisioned (set " + PASS_FILE + ")");
+                        Log.w(TAG, "no password provisioned");
                     } else {
                         ok = signInOnce(upstreamHost, upstreamPort, user, pass);
                     }
@@ -197,7 +233,6 @@ final class HermesAutoLogin {
                         continue;
                     }
                     cookies.setCookie("http://" + host + ":" + port + "/", pair);
-                    // Also seed the local loopback origin used by the WebView.
                     cookies.setCookie(LocalLoopbackProxy.localOrigin() + "/", pair);
                 }
             }
