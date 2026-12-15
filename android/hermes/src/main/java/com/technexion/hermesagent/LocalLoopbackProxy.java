@@ -451,14 +451,12 @@ final class LocalLoopbackProxy {
             return readChunkedBody(in, buf, bodyStart);
         }
         if (contentLength < 0) {
-            // GET/HEAD typically have no body and no length — stop at headers.
-            String method = firstLine(new String(all, 0, headerEnd, ASCII)).toUpperCase(Locale.US);
-            if (method.startsWith("GET ") || method.startsWith("HEAD ")
-                    || method.startsWith("OPTIONS ") || method.startsWith("DELETE ")) {
-                return trimTo(all, bodyStart);
-            }
-            pipeRemaining(in, buf);
-            return buf.toByteArray();
+            // A request with neither Content-Length nor Transfer-Encoding has a
+            // zero-length body (RFC 7230 3.3.3) whatever its method. Reading to EOF
+            // here is what used to hang the WebView: a browser holds the connection
+            // open, so the read blocked until the socket timeout and the request
+            // never reached upstream. "Read until EOF" is a response-only rule.
+            return trimTo(all, bodyStart);
         }
         int have = all.length - bodyStart;
         while (have < contentLength) {
@@ -504,17 +502,6 @@ final class LocalLoopbackProxy {
         byte[] end = new byte[]{'\r', '\n', '0', '\r', '\n'};
         return indexOfFrom(data, end, Math.max(0, bodyStart - 2)) >= 0
                 || indexOfFrom(data, new byte[]{'0', '\r', '\n', '\r', '\n'}, bodyStart) >= 0;
-    }
-
-    private static void pipeRemaining(InputStream in, ByteArrayOutputStream buf) throws IOException {
-        byte[] tmp = new byte[4096];
-        int n;
-        while ((n = in.read(tmp)) >= 0) {
-            buf.write(tmp, 0, n);
-            if (buf.size() > 16 * 1024 * 1024) {
-                break;
-            }
-        }
     }
 
     private static int parseContentLength(String head) {

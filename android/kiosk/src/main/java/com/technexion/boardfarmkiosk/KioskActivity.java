@@ -122,8 +122,6 @@ public class KioskActivity extends Activity {
                 | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED);
         MicAccess.prepareWebViewFlags();
         MicAccess.requestRuntimePermission(this);
-        // LocalHttpsProxy abandoned — ProxyCaInstall is a no-op (no device CA install).
-        ProxyCaInstall.installIfOwner(this);
 
         root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
@@ -407,7 +405,8 @@ public class KioskActivity extends Activity {
 
             @Override
             public void onReceivedSslError(WebView view, SslErrorHandler handler, SslError error) {
-                // LocalHttpsProxy is inactive — never bypass TLS validation.
+                // Hermes is served over plain HTTP loopback; nothing here should
+                // ever be reached over TLS, so never bypass certificate validation.
                 if (handler != null) {
                     handler.cancel();
                 }
