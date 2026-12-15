@@ -1,12 +1,10 @@
 # Handover: Hermes mic / Dictate on Boardfarm WebView kiosk
 
-**Update:** 2026-12-15 (SPA + mic PASS on e2d6dea; security harden BindException + pass storage)  
+**Update:** 2026-12-15 (Agentic: drop JS password inject + su-cat; gate DOM/console)  
 **Branch:** `cursor/android-webview-perf-0094`  
 **Board:** EDM-G-IMX8MP (Android 16), serial `041c30009a203fa1`, IP `10.20.31.28/23`  
 **Hermes upstream:** `http://10.20.30.205:9120` (user `admin`)  
-**Password provisioning (pick one; never commit):**  
-1. App-private: write `hermes-pass` into the app `filesDir` (owner-only), or  
-2. Root-only staging: `/data/local/tmp/hermes-pass` mode **600** + `su 0 cat` (app copies into private storage). **Do not chmod 644.**  
+**Password provisioning (never commit):** app-private `filesDir/hermes-pass` only (no `su cat` staging).  
 **Dashboard:** `http://10.20.30.205:4000`  
 **ADB:** `D:\tmp\android-sdk\platform-tools\adb.exe`  
 **Root:** `su 0`  
@@ -19,16 +17,18 @@
 | Item | Status |
 |------|--------|
 | Loopback SPA (not about:blank) | **PASS** |
-| Mic / Dictate (`secure` + `gUM` + AUDIO_CAPTURE) | **PASS** on e2d6dea |
+| Mic / Dictate (`secure` + `gUM` + AUDIO_CAPTURE) | **PASS** (API cookie login + loopback) |
 | BindException fail-open | **Fixed** — refuse foreign `:9120` listener |
-| Pass file world-readable 644 | **Fixed** — app-private + su-cat staging only |
+| Pass file / JS password inject / su-cat | **Fixed** — filesDir only; API cookie login; no `evaluateJavascript` password |
+| Ungated DOM/console logcat | **Fixed** — gated on `FLAG_DEBUGGABLE` |
 
 ---
 
 ## Security notes (post-review)
 
 - `LocalLoopbackProxy` fails closed on `EADDRINUSE`. Companion must not expect to “reuse” kiosk’s port; stop kiosk proxy or free `:9120` before companion bind.
-- Never document or chmod staging password to 644.
+- Login is API cookie seed only (no WebView password injection).
+- Verbose DOM/console→logcat only when debuggable; keep listen/login/mic-grant smoke tags.
 
 ---
 
@@ -39,14 +39,13 @@ powershell -ExecutionPolicy Bypass -File android\kiosk\build.ps1
 $adb = 'D:\tmp\android-sdk\platform-tools\adb.exe'
 & $adb -s 041c30009a203fa1 push android\kiosk\build\boardfarm-kiosk.apk /data/local/tmp/
 & $adb -s 041c30009a203fa1 shell su 0 pm install -r -d /data/local/tmp/boardfarm-kiosk.apk
-# Staging password root-only (do not log value; do NOT chmod 644):
-# echo -n 'THE_PASSWORD' | & $adb -s 041c30009a203fa1 shell su 0 tee /data/local/tmp/hermes-pass > $null
-& $adb -s 041c30009a203fa1 shell su 0 chmod 600 /data/local/tmp/hermes-pass
+# Seed password into app-private filesDir (do not log value):
+# & $adb -s 041c30009a203fa1 shell "run-as com.technexion.boardfarmkiosk sh -c 'echo -n THE_PASSWORD > files/hermes-pass'"
 & $adb -s 041c30009a203fa1 shell su 0 kill -9 $( & $adb -s 041c30009a203fa1 shell pidof com.technexion.boardfarmkiosk )
 Start-Sleep -Seconds 3
 & $adb -s 041c30009a203fa1 shell su 0 am start -n com.technexion.boardfarmkiosk/.KioskActivity
 # Hermes tab ~ [365,38]
-& $adb -s 041c30009a203fa1 logcat -d -s BoardfarmKiosk:I BoardfarmLoopback:I BoardfarmMic:I BoardfarmConsole:I HermesAutoLogin:I *:S
+& $adb -s 041c30009a203fa1 logcat -d -s BoardfarmKiosk:I BoardfarmLoopback:I BoardfarmMic:I HermesAutoLogin:I *:S
 ```
 
-Confirm: loopback listen + login + `BoardfarmMicProbe` `secure:true`/`md:true`/`gUM ok` + `grant AUDIO_CAPTURE`. No “reusing existing loopback proxy” log. No load if bind fails.
+Confirm: loopback listen + login HTTP 2xx + mic `grant AUDIO_CAPTURE` (probe `ok` on release). No password in JS/logcat. No load if bind fails.

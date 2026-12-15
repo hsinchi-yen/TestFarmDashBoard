@@ -50,7 +50,7 @@ public class KioskActivity extends Activity {
     private static final String HERMES_LAN_HOST = "10.20.30.205";
     private static final int HERMES_LAN_PORT = 9120;
     private static final String HERMES_USER = "admin";
-    // Provision via app filesDir/hermes-pass (or root-only staging + su cat). Do not commit.
+    // Provision via app filesDir/hermes-pass. Do not commit.
     private static final String HERMES_PASS = "";
     private static final long LOAD_WATCHDOG_MS = 15000L;
     private static final long PROXY_READY_MS = 3000L;
@@ -385,7 +385,6 @@ public class KioskActivity extends Activity {
                 if (mainFrameFailed || url == null || !url.startsWith(activeOrigin())) {
                     return;
                 }
-                maybeAutoLogin(view, url);
                 if (url.startsWith(DASHBOARD_URL) || url.contains(":4000/")) {
                     view.evaluateJavascript(WebViewTune.DASHBOARD_PERF_JS, null);
                     markPageReady();
@@ -450,53 +449,63 @@ public class KioskActivity extends Activity {
         if (view == null || isFinishing() || !"hermes".equals(activeAppId)) {
             return;
         }
-        view.evaluateJavascript(
-                "(function(){return location.href+' | '+document.title+' | '"
-                        + "+(document.body?document.body.innerText.slice(0,160):'');})();",
-                new ValueCallback<String>() {
-                    @Override
-                    public void onReceiveValue(String value) {
-                        android.util.Log.i("BoardfarmKiosk", "dom try=" + attempt + " value=" + value);
-                        if (value != null && value.contains("about:blank") && attempt + 1 < DOM_PROBE_MAX) {
-                            handler.postDelayed(new Runnable() {
-                                @Override
-                                public void run() {
-                                    probeHermesDocument(view, attempt + 1);
-                                }
-                            }, 350);
-                            return;
+        final boolean verbose = (getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0;
+        // Production: only check blank vs ready (no title/body dump to logcat).
+        String js = verbose
+                ? "(function(){return location.href+' | '+document.title+' | '"
+                + "+(document.body?document.body.innerText.slice(0,160):'');})();"
+                : "(function(){return location.href.indexOf('about:blank')===0?'blank':'ok';})();";
+        view.evaluateJavascript(js, new ValueCallback<String>() {
+            @Override
+            public void onReceiveValue(String value) {
+                if (verbose) {
+                    android.util.Log.i("BoardfarmKiosk", "dom try=" + attempt + " value=" + value);
+                } else {
+                    android.util.Log.i("BoardfarmKiosk", "dom try=" + attempt
+                            + " state=" + value);
+                }
+                boolean blank = value != null && (value.contains("about:blank")
+                        || (!verbose && value.contains("\"blank\"")));
+                if (blank && attempt + 1 < DOM_PROBE_MAX) {
+                    handler.postDelayed(new Runnable() {
+                        @Override
+                        public void run() {
+                            probeHermesDocument(view, attempt + 1);
                         }
-                        if (value != null && value.contains("about:blank")) {
-                            hermesBlankRetries++;
-                            android.util.Log.e("BoardfarmKiosk", "Hermes document stayed about:blank retries="
-                                    + hermesBlankRetries);
-                            if (hermesBlankRetries >= 3) {
-                                status.setVisibility(View.VISIBLE);
-                                status.setText("Hermes blank (see log)");
-                                handler.removeCallbacks(loadWatchdog);
-                                return;
-                            }
-                            mainFrameFailed = true;
-                            pageReady = false;
-                            webViewStarted = false;
-                            status.setVisibility(View.VISIBLE);
-                            status.setText("Hermes blank — retrying");
-                            handler.postDelayed(new Runnable() {
-                                @Override
-                                public void run() {
-                                    if (!isFinishing() && "hermes".equals(activeAppId)) {
-                                        showActiveApp();
-                                    }
-                                }
-                            }, 800);
-                            return;
-                        }
-                        hermesBlankRetries = 0;
-                        markPageReady();
-                        // Exercise secure-context + PermissionRequest path for Dictate/mic.
-                        MicAccess.probeAndWarm(view);
+                    }, 350);
+                    return;
+                }
+                if (blank) {
+                    hermesBlankRetries++;
+                    android.util.Log.e("BoardfarmKiosk", "Hermes document stayed about:blank retries="
+                            + hermesBlankRetries);
+                    if (hermesBlankRetries >= 3) {
+                        status.setVisibility(View.VISIBLE);
+                        status.setText("Hermes blank (see log)");
+                        handler.removeCallbacks(loadWatchdog);
+                        return;
                     }
-                });
+                    mainFrameFailed = true;
+                    pageReady = false;
+                    webViewStarted = false;
+                    status.setVisibility(View.VISIBLE);
+                    status.setText("Hermes blank — retrying");
+                    handler.postDelayed(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (!isFinishing() && "hermes".equals(activeAppId)) {
+                                showActiveApp();
+                            }
+                        }
+                    }, 800);
+                    return;
+                }
+                hermesBlankRetries = 0;
+                markPageReady();
+                // Exercise secure-context + PermissionRequest path for Dictate/mic.
+                MicAccess.probeAndWarm(view);
+            }
+        });
     }
 
     @Override
@@ -552,60 +561,6 @@ public class KioskActivity extends Activity {
     private boolean isActiveMainFrame(WebResourceRequest request) {
         return request != null && request.isForMainFrame() && request.getUrl() != null
                 && request.getUrl().toString().startsWith(activeOrigin());
-    }
-
-    private void maybeAutoLogin(final WebView view, String url) {
-        if (hermesLoginAttempted || !"hermes".equals(activeAppId) || url == null) {
-            return;
-        }
-        if (!url.contains("/login")) {
-            return;
-        }
-        final int[] attempt = new int[]{0};
-        final Runnable[] box = new Runnable[1];
-        box[0] = new Runnable() {
-            @Override
-            public void run() {
-                if (view == null || isFinishing() || !"hermes".equals(activeAppId)) {
-                    return;
-                }
-                attempt[0]++;
-                String js = "(function(){"
-                        + "var u=document.querySelector('input[name=username]');"
-                        + "var p=document.querySelector('input[name=password]');"
-                        + "var f=document.querySelector('form.provider-form[data-provider=basic]');"
-                        + "if(!u||!p||!f){return 'no-form';}"
-                        + "u.value=" + jsString(HERMES_USER) + ";"
-                        + "p.value=" + jsString(HermesAutoLogin.resolvePassword(KioskActivity.this, HERMES_PASS)) + ";"
-                        + "u.dispatchEvent(new Event('input',{bubbles:true}));"
-                        + "p.dispatchEvent(new Event('input',{bubbles:true}));"
-                        + "f.dispatchEvent(new Event('submit',{cancelable:true,bubbles:true}));"
-                        + "return 'submitted';"
-                        + "})();";
-                view.evaluateJavascript(js, new ValueCallback<String>() {
-                    @Override
-                    public void onReceiveValue(String value) {
-                        if (value != null && value.contains("submitted")) {
-                            hermesLoginAttempted = true;
-                            return;
-                        }
-                        if (attempt[0] < 8) {
-                            handler.postDelayed(box[0], 400);
-                        } else {
-                            hermesLoginAttempted = true;
-                        }
-                    }
-                });
-            }
-        };
-        handler.post(box[0]);
-    }
-
-    private static String jsString(String value) {
-        if (value == null) {
-            return "''";
-        }
-        return "'" + value.replace("\\", "\\\\").replace("'", "\\'").replace("\n", "\\n").replace("\r", "") + "'";
     }
 
     private static boolean isUnreachableFontHost(String host) {

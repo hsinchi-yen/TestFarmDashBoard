@@ -11,7 +11,6 @@ import org.json.JSONObject;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileInputStream;
-import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
@@ -24,8 +23,6 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 final class HermesAutoLogin {
     private static final String TAG = "HermesAutoLogin";
-    /** Optional root-only staging path; read only via {@code su 0 cat}, never chmod 644. */
-    private static final String STAGING_PASS_FILE = "/data/local/tmp/hermes-pass";
     private static final String PRIVATE_PASS_NAME = "hermes-pass";
     private static final Handler main = new Handler(Looper.getMainLooper());
     private static final Object LOCK = new Object();
@@ -41,10 +38,8 @@ final class HermesAutoLogin {
     }
 
     /**
-     * Prefer compile-time value; else app-private {@code files/hermes-pass}; else
-     * root-only staging via {@code su 0 cat /data/local/tmp/hermes-pass} (do not make
-     * that staging file world-readable). Successful staging reads are copied into
-     * app-private storage for later launches.
+     * Prefer compile-time value; else app-private {@code filesDir/hermes-pass}.
+     * No {@code su} staging path (symlink / privileged-read risk).
      */
     static String resolvePassword(Context context, String compiled) {
         if (compiled != null && compiled.length() > 0) {
@@ -56,15 +51,7 @@ final class HermesAutoLogin {
                 return priv;
             }
         }
-        String staged = readPassFileViaSu();
-        if (staged != null && staged.length() > 0) {
-            if (context != null) {
-                writePrivatePass(context, staged);
-            }
-            return staged;
-        }
-        Log.w(TAG, "no password: put hermes-pass in app filesDir or root-only "
-                + STAGING_PASS_FILE + " (su cat; not world-readable)");
+        Log.w(TAG, "no password: seed app-private filesDir/" + PRIVATE_PASS_NAME);
         return "";
     }
 
@@ -91,51 +78,6 @@ final class HermesAutoLogin {
         } catch (Exception e) {
             Log.w(TAG, "private pass read failed: " + e.getMessage());
             return "";
-        }
-    }
-
-    private static void writePrivatePass(Context context, String pass) {
-        try {
-            File out = privatePassFile(context);
-            FileOutputStream fos = new FileOutputStream(out);
-            try {
-                fos.write(pass.getBytes(StandardCharsets.UTF_8));
-            } finally {
-                fos.close();
-            }
-            // App-private file; best-effort owner-only mode.
-            //noinspection ResultOfMethodCallIgnored
-            out.setReadable(false, false);
-            //noinspection ResultOfMethodCallIgnored
-            out.setWritable(false, false);
-            //noinspection ResultOfMethodCallIgnored
-            out.setReadable(true, true);
-            //noinspection ResultOfMethodCallIgnored
-            out.setWritable(true, true);
-        } catch (Exception e) {
-            Log.w(TAG, "private pass write failed: " + e.getMessage());
-        }
-    }
-
-    private static String readPassFileViaSu() {
-        Process p = null;
-        try {
-            p = Runtime.getRuntime().exec(new String[]{"su", "0", "cat", STAGING_PASS_FILE});
-            InputStream in = p.getInputStream();
-            byte[] buf = new byte[512];
-            int n = in.read(buf);
-            int code = p.waitFor();
-            if (code != 0 || n <= 0) {
-                return "";
-            }
-            return new String(buf, 0, n, StandardCharsets.UTF_8).trim();
-        } catch (Exception e) {
-            Log.w(TAG, "staging pass su cat failed: " + e.getMessage());
-            return "";
-        } finally {
-            if (p != null) {
-                p.destroy();
-            }
         }
     }
 

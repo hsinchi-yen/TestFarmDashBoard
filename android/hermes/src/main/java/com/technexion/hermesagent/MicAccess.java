@@ -4,6 +4,7 @@ import android.Manifest;
 import android.app.Activity;
 import android.app.admin.DevicePolicyManager;
 import android.content.ComponentName;
+import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
@@ -112,7 +113,9 @@ final class MicAccess {
         return new WebChromeClient() {
             @Override
             public boolean onConsoleMessage(ConsoleMessage consoleMessage) {
-                if (consoleMessage != null) {
+                // Verbose console→logcat only on debuggable builds (may include page content).
+                if (consoleMessage != null
+                        && (activity.getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
                     Log.i("HermesConsole", consoleMessage.messageLevel()
                             + " " + consoleMessage.sourceId() + ":" + consoleMessage.lineNumber()
                             + " " + consoleMessage.message());
@@ -204,7 +207,16 @@ final class MicAccess {
         webView.evaluateJavascript(PROBE_AND_WARM_JS, new ValueCallback<String>() {
             @Override
             public void onReceiveValue(String value) {
-                Log.i(TAG, "probe result=" + value);
+                // Minimal smoke tag for board verify; full payload only when debuggable.
+                boolean verbose = webView.getContext() != null
+                        && (webView.getContext().getApplicationInfo().flags
+                        & ApplicationInfo.FLAG_DEBUGGABLE) != 0;
+                if (verbose) {
+                    Log.i(TAG, "probe result=" + value);
+                } else {
+                    boolean ok = value != null && value.contains("warm-started");
+                    Log.i(TAG, "probe " + (ok ? "ok" : "fail"));
+                }
             }
         });
     }

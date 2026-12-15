@@ -40,7 +40,7 @@ import java.io.ByteArrayInputStream;
 public class HermesActivity extends Activity {
     /** Lab credentials supplied for the Hermes Agent portal. */
     private static final String LOGIN_USER = "admin";
-    // Provision via app filesDir/hermes-pass (or root-only staging + su cat). Do not commit.
+    // Provision via app filesDir/hermes-pass. Do not commit.
     private static final String LOGIN_PASS = "";
     private static final long LOAD_WATCHDOG_MS = 15000L;
 
@@ -378,7 +378,6 @@ public class HermesActivity extends Activity {
                 if (mainFrameFailed || url == null || !url.startsWith(origin())) {
                     return;
                 }
-                maybeAutoLogin(view, url);
                 view.evaluateJavascript(WebViewTune.HERMES_PERF_JS, null);
                 pageReady = true;
                 status.setVisibility(View.GONE);
@@ -421,55 +420,6 @@ public class HermesActivity extends Activity {
                 }
             }
         });
-    }
-
-    private void maybeAutoLogin(final WebView view, String url) {
-        if (url == null || !url.contains("/login")) {
-            return;
-        }
-        // Fallback if API cookie login did not stick; retry until the form exists.
-        final int[] attempt = new int[]{0};
-        final Runnable[] box = new Runnable[1];
-        box[0] = new Runnable() {
-            @Override
-            public void run() {
-                if (view == null || isFinishing()) {
-                    return;
-                }
-                attempt[0]++;
-                String js = "(function(){"
-                        + "var u=document.querySelector('input[name=username]');"
-                        + "var p=document.querySelector('input[name=password]');"
-                        + "var f=document.querySelector('form.provider-form[data-provider=basic]');"
-                        + "if(!u||!p||!f){return 'no-form';}"
-                        + "u.value=" + jsString(LOGIN_USER) + ";"
-                        + "p.value=" + jsString(HermesAutoLogin.resolvePassword(HermesActivity.this, LOGIN_PASS)) + ";"
-                        + "u.dispatchEvent(new Event('input',{bubbles:true}));"
-                        + "p.dispatchEvent(new Event('input',{bubbles:true}));"
-                        + "fetch('/auth/password-login',{method:'POST',headers:{'Content-Type':'application/json'},"
-                        + " credentials:'same-origin',"
-                        + " body:JSON.stringify({provider:'basic',username:u.value,password:p.value,next:'/'})})"
-                        + ".then(function(r){return r.ok?r.json():Promise.reject(r.status);})"
-                        + ".then(function(d){location.assign((d&&d.next)||'/');})"
-                        + ".catch(function(){f.dispatchEvent(new Event('submit',{cancelable:true,bubbles:true}));});"
-                        + "return 'ok';"
-                        + "})();";
-                view.evaluateJavascript(js, new android.webkit.ValueCallback<String>() {
-                    @Override
-                    public void onReceiveValue(String value) {
-                        loginAttempted = true;
-                        if (value != null && value.contains("no-form") && attempt[0] < 8) {
-                            handler.postDelayed(box[0], 400);
-                        }
-                    }
-                });
-            }
-        };
-        handler.post(box[0]);
-    }
-
-    private static String jsString(String value) {
-        return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'";
     }
 
     private void armLoadWatchdog() {
