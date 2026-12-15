@@ -232,7 +232,9 @@ final class HermesAutoLogin {
                     if (sanitized == null) {
                         continue;
                     }
-                    cookies.setCookie("http://" + host + ":" + port + "/", sanitized);
+                    // Seed only the loopback mic origin. CookieManager keys by host (not port),
+                    // so seeding the LAN Hermes host would also attach cookies to the dashboard
+                    // WebView origin on the same host (e.g. :4000).
                     cookies.setCookie(LocalLoopbackProxy.localOrigin() + "/", sanitized);
                 }
             }
