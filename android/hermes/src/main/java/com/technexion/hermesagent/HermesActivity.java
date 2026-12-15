@@ -74,6 +74,8 @@ public class HermesActivity extends Activity {
     private boolean mainFrameFailed;
     private boolean kioskLocked;
     private boolean loginAttempted;
+    /** Bumps on each sign-in request so stale login callbacks cannot loadUrl. */
+    private int hermesLoadGen;
     private ConnectivityManager.NetworkCallback networkCallback;
     private final Button[] appButtons = new Button[APPS.length];
 
@@ -255,6 +257,7 @@ public class HermesActivity extends Activity {
         webViewStarted = false;
         mainFrameFailed = false;
         loginAttempted = false;
+        hermesLoadGen++;
         highlightActiveApp();
         status.setVisibility(View.VISIBLE);
         status.setText("Loading " + app.label);
@@ -320,12 +323,13 @@ public class HermesActivity extends Activity {
         status.setText("Signing in to Hermes");
         LocalLoopbackProxy.start(activeHost, HostReachHelper.PORT);
         final String pass = HermesAutoLogin.resolvePassword(LOGIN_PASS);
+        final int loadGen = ++hermesLoadGen;
         // Prefer API login + cookies so the first paint is already authenticated.
         HermesAutoLogin.signInAsync(activeHost, HostReachHelper.PORT, LOGIN_USER, pass,
                 new HermesAutoLogin.Callback() {
                     @Override
                     public void onDone(boolean signedIn) {
-                        if (isFinishing()) {
+                        if (isFinishing() || loadGen != hermesLoadGen) {
                             return;
                         }
                         if (!LocalLoopbackProxy.awaitReady(3000L)) {

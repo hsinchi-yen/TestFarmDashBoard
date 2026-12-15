@@ -90,6 +90,8 @@ public class KioskActivity extends Activity {
     private boolean kioskLocked = true;
     private boolean hermesLoginAttempted;
     private int hermesBlankRetries;
+    /** Bumps on each Hermes sign-in request so stale login callbacks cannot loadUrl. */
+    private int hermesLoadGen;
     private ConnectivityManager.NetworkCallback networkCallback;
     private final Button[] appButtons = new Button[APPS.length];
 
@@ -243,6 +245,7 @@ public class KioskActivity extends Activity {
         mainFrameFailed = false;
         hermesLoginAttempted = false;
         hermesBlankRetries = 0;
+        hermesLoadGen++;
         highlightActiveApp();
         status.setVisibility(View.VISIBLE);
         status.setText("Loading " + app.label);
@@ -310,11 +313,12 @@ public class KioskActivity extends Activity {
             LocalLoopbackProxy.start(HERMES_LAN_HOST, HERMES_LAN_PORT);
             final String hermesTarget = HERMES_URL;
             final String hermesPass = HermesAutoLogin.resolvePassword(HERMES_PASS);
+            final int loadGen = ++hermesLoadGen;
             HermesAutoLogin.signInAsync(HERMES_LAN_HOST, HERMES_LAN_PORT, HERMES_USER, hermesPass,
                     new HermesAutoLogin.Callback() {
                         @Override
                         public void onDone(boolean signedIn) {
-                            if (isFinishing() || !"hermes".equals(activeAppId)) {
+                            if (isFinishing() || !"hermes".equals(activeAppId) || loadGen != hermesLoadGen) {
                                 return;
                             }
                             if (!LocalLoopbackProxy.awaitReady(PROXY_READY_MS)) {
@@ -324,7 +328,7 @@ public class KioskActivity extends Activity {
                             hermesLoginAttempted = signedIn;
                             status.setText("Loading Hermes");
                             android.util.Log.i("BoardfarmKiosk", "load Hermes signedIn="
-                                    + signedIn + " url=" + hermesTarget);
+                                    + signedIn + " url=" + hermesTarget + " gen=" + loadGen);
                             // Avoid stopLoading(): it can leave the document as about:blank
                             // while onPageFinished still reports the target URL.
                             webView.loadUrl(hermesTarget);

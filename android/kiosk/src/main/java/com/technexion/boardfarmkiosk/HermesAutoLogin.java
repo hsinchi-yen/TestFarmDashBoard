@@ -24,7 +24,10 @@ final class HermesAutoLogin {
     private static final String TAG = "HermesAutoLogin";
     private static final String PASS_FILE = "/data/local/tmp/hermes-pass";
     private static final Handler main = new Handler(Looper.getMainLooper());
+    private static final Object LOCK = new Object();
     private static final AtomicBoolean inFlight = new AtomicBoolean(false);
+    /** Latest waiter while a login is already running; replaces any previous waiter. */
+    private static Callback coalescedCallback;
 
     interface Callback {
         void onDone(boolean signedIn);
@@ -63,16 +66,16 @@ final class HermesAutoLogin {
     static void signInAsync(final String upstreamHost, final int upstreamPort,
                             final String user, final String pass, final Callback callback) {
         if (!inFlight.compareAndSet(false, true)) {
-            // Another login is running; still unblock the WebView load path.
-            main.post(new Runnable() {
-                @Override
-                public void run() {
-                    if (callback != null) {
-                        callback.onDone(false);
-                    }
-                }
-            });
+            // Join the in-flight login. Do not fire onDone(false) here — that would
+            // loadUrl before cookies exist and overlap with the original completion.
+            synchronized (LOCK) {
+                coalescedCallback = callback;
+            }
+            Log.i(TAG, "login already in flight; coalescing callback");
             return;
+        }
+        synchronized (LOCK) {
+            coalescedCallback = null;
         }
         new Thread(new Runnable() {
             @Override
@@ -87,13 +90,19 @@ final class HermesAutoLogin {
                 } catch (Exception e) {
                     Log.w(TAG, "login failed: " + e.getMessage());
                 } finally {
-                    inFlight.set(false);
                     final boolean signedIn = ok;
+                    final Callback deliver;
+                    synchronized (LOCK) {
+                        // Prefer the latest waiter if a second sign-in was requested.
+                        deliver = coalescedCallback != null ? coalescedCallback : callback;
+                        coalescedCallback = null;
+                        inFlight.set(false);
+                    }
                     main.post(new Runnable() {
                         @Override
                         public void run() {
-                            if (callback != null) {
-                                callback.onDone(signedIn);
+                            if (deliver != null) {
+                                deliver.onDone(signedIn);
                             }
                         }
                     });
@@ -148,7 +157,7 @@ final class HermesAutoLogin {
                         continue;
                     }
                     cookies.setCookie("http://" + host + ":" + port + "/", pair);
-                    // Also seed the local HTTPS proxy origin used by the WebView.
+                    // Also seed the local loopback origin used by the WebView.
                     cookies.setCookie(LocalLoopbackProxy.localOrigin() + "/", pair);
                 }
             }
