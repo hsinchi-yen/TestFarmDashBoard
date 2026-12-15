@@ -83,6 +83,16 @@ final class MicAccess {
     static WebChromeClient chromeClient() {
         return new WebChromeClient() {
             @Override
+            public boolean onConsoleMessage(android.webkit.ConsoleMessage consoleMessage) {
+                if (consoleMessage != null) {
+                    android.util.Log.i("BoardfarmConsole", consoleMessage.messageLevel()
+                            + " " + consoleMessage.sourceId() + ":" + consoleMessage.lineNumber()
+                            + " " + consoleMessage.message());
+                }
+                return super.onConsoleMessage(consoleMessage);
+            }
+
+            @Override
             public void onPermissionRequest(final PermissionRequest request) {
                 if (request == null) {
                     return;

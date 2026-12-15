@@ -10,14 +10,18 @@ import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.Charset;
+import java.util.Locale;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Plain HTTP loopback front for Hermes. Hermes enables mic for {@code 127.0.0.1}
  * tunnel origins; Chromium is also flagged to treat that origin as secure.
  *
- * <p>Each client connection is one request/response with {@code Connection: close}
- * so keep-alive upstream sockets cannot stall the WebView on an open pipe.
+ * <p>Each plain-HTTP exchange forces {@code Connection: close} and forwards a
+ * framed response (Content-Length / chunked) so keep-alive upstream sockets
+ * cannot stall the WebView. WebSocket upgrades stay bidirectional.
  */
 final class LocalLoopbackProxy {
     private static final String TAG = "BoardfarmLoopback";
@@ -25,6 +29,7 @@ final class LocalLoopbackProxy {
     private static final Charset ASCII = Charset.forName("US-ASCII");
 
     private static final AtomicBoolean started = new AtomicBoolean(false);
+    private static volatile CountDownLatch ready = new CountDownLatch(1);
     private static volatile String upstreamHost = "10.20.30.205";
     private static volatile int upstreamPort = 9120;
 
@@ -35,12 +40,22 @@ final class LocalLoopbackProxy {
         return "http://127.0.0.1:" + PORT;
     }
 
+    static boolean awaitReady(long timeoutMs) {
+        try {
+            return ready.await(timeoutMs, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+    }
+
     static void start(String host, int port) {
         upstreamHost = host;
         upstreamPort = port;
         if (!started.compareAndSet(false, true)) {
             return;
         }
+        ready = new CountDownLatch(1);
         Thread t = new Thread(new Runnable() {
             @Override
             public void run() {
@@ -49,6 +64,7 @@ final class LocalLoopbackProxy {
                 } catch (Exception e) {
                     Log.e(TAG, "loopback proxy failed", e);
                     started.set(false);
+                    ready.countDown();
                 }
             }
         }, "boardfarm-loopback-proxy");
@@ -57,8 +73,9 @@ final class LocalLoopbackProxy {
     }
 
     private static void serve() throws Exception {
-        ServerSocket server = new ServerSocket(PORT, 50, InetAddress.getByName("127.0.0.1"));
+        ServerSocket server = new ServerSocket(PORT, 128, InetAddress.getByName("127.0.0.1"));
         Log.i(TAG, "listening on " + localOrigin() + " -> " + upstreamHost + ":" + upstreamPort);
+        ready.countDown();
         while (true) {
             final Socket client = server.accept();
             Thread worker = new Thread(new Runnable() {
@@ -83,6 +100,7 @@ final class LocalLoopbackProxy {
                 return;
             }
             String head = headerText(headAndBody);
+            String requestLine = firstLine(head);
             boolean isWebSocket = containsIgnoreCase(head, "\r\nUpgrade: websocket");
             byte[] rewritten = rewriteRequest(headAndBody);
 
@@ -94,6 +112,7 @@ final class LocalLoopbackProxy {
             uout.flush();
 
             if (isWebSocket) {
+                Log.i(TAG, "ws " + requestLine);
                 final Socket up = upstream;
                 final Socket cl = client;
                 Thread upToClient = new Thread(new Runnable() {
@@ -105,10 +124,10 @@ final class LocalLoopbackProxy {
                 upToClient.setDaemon(true);
                 upToClient.start();
                 pipe(client, upstream);
-                upToClient.join(60000);
+                upToClient.join(120000);
             } else {
-                // Request was rewritten with Connection: close, so upstream EOF ends the response.
-                pipe(upstream.getInputStream(), client.getOutputStream());
+                int status = forwardHttpResponse(upstream.getInputStream(), client.getOutputStream());
+                Log.i(TAG, "http " + requestLine + " -> " + status);
             }
         } catch (Exception e) {
             Log.w(TAG, "conn error: " + e.getMessage());
@@ -116,6 +135,193 @@ final class LocalLoopbackProxy {
             closeQuietly(client);
             closeQuietly(upstream);
         }
+    }
+
+    /**
+     * Copy one HTTP response, rewriting hop-by-hop headers and absolute
+     * Location/Set-Cookie values back onto the loopback origin. Stops after the
+     * framed body so a keep-alive upstream cannot hang the client socket.
+     */
+    private static int forwardHttpResponse(InputStream in, OutputStream out) throws IOException {
+        ByteArrayOutputStream headerBuf = new ByteArrayOutputStream();
+        byte[] tmp = new byte[4096];
+        int headerEnd = -1;
+        while (headerEnd < 0) {
+            int n = in.read(tmp);
+            if (n < 0) {
+                if (headerBuf.size() > 0) {
+                    out.write(headerBuf.toByteArray());
+                    out.flush();
+                }
+                return -1;
+            }
+            headerBuf.write(tmp, 0, n);
+            byte[] all = headerBuf.toByteArray();
+            headerEnd = indexOf(all, new byte[]{'\r', '\n', '\r', '\n'});
+            if (headerBuf.size() > 1024 * 1024) {
+                throw new IOException("response headers too large");
+            }
+        }
+        byte[] raw = headerBuf.toByteArray();
+        String rawHeaders = new String(raw, 0, headerEnd, ASCII);
+        int status = parseStatusCode(rawHeaders);
+        boolean chunked = containsIgnoreCase(rawHeaders, "\r\nTransfer-Encoding: chunked");
+        int contentLength = parseContentLength(rawHeaders);
+        boolean noBody = status == 204 || status == 304 || (status >= 100 && status < 200);
+        byte[] newHead = rewriteResponseHeaders(rawHeaders).getBytes(ASCII);
+        out.write(newHead);
+        out.flush();
+
+        int bodyStart = headerEnd + 4;
+        int already = raw.length - bodyStart;
+        if (noBody) {
+            return status;
+        }
+        if (chunked) {
+            if (already > 0) {
+                out.write(raw, bodyStart, already);
+                out.flush();
+            }
+            // After any buffered prefix, copy until the terminal chunk (best-effort via EOF
+            // after Connection: close request) — still frame-aware for logging.
+            copyChunkedRemainder(in, out, already > 0 ? slice(raw, bodyStart) : new byte[0]);
+            return status;
+        }
+        if (contentLength >= 0) {
+            if (already > 0) {
+                int use = Math.min(already, contentLength);
+                out.write(raw, bodyStart, use);
+                out.flush();
+                already = use;
+            }
+            int remaining = contentLength - Math.max(0, already);
+            copyFixed(in, out, remaining);
+            return status;
+        }
+        // HTTP/1.0 style: no length — drain until EOF.
+        if (already > 0) {
+            out.write(raw, bodyStart, already);
+            out.flush();
+        }
+        pipe(in, out);
+        return status;
+    }
+
+    private static String rewriteResponseHeaders(String headers) {
+        String[] lines = headers.split("\r\n");
+        if (lines.length == 0) {
+            return headers + "\r\n\r\n";
+        }
+        StringBuilder out = new StringBuilder();
+        out.append(lines[0]).append("\r\n");
+        String loopHost = "127.0.0.1:" + PORT;
+        String upHost = upstreamHost + ":" + upstreamPort;
+        for (int i = 1; i < lines.length; i++) {
+            String line = lines[i];
+            if (line.regionMatches(true, 0, "Connection:", 0, 11)
+                    || line.regionMatches(true, 0, "Keep-Alive:", 0, 11)
+                    || line.regionMatches(true, 0, "Proxy-Connection:", 0, 17)
+                    || line.regionMatches(true, 0, "Transfer-Encoding:", 0, 18)
+                    || line.regionMatches(true, 0, "Content-Length:", 0, 15)) {
+                // Re-emit framing headers below from the original values we still need.
+                // Content-Length / Transfer-Encoding must be preserved for the body we forward.
+                if (line.regionMatches(true, 0, "Content-Length:", 0, 15)
+                        || line.regionMatches(true, 0, "Transfer-Encoding:", 0, 18)) {
+                    out.append(line).append("\r\n");
+                }
+                continue;
+            }
+            if (line.regionMatches(true, 0, "Location:", 0, 9)) {
+                out.append("Location: ")
+                        .append(rewriteAbsoluteUrl(line.substring(9).trim(), upHost, loopHost))
+                        .append("\r\n");
+            } else if (line.regionMatches(true, 0, "Set-Cookie:", 0, 11)) {
+                out.append("Set-Cookie: ")
+                        .append(rewriteSetCookie(line.substring(11).trim(), upHost, loopHost))
+                        .append("\r\n");
+            } else {
+                out.append(line).append("\r\n");
+            }
+        }
+        out.append("Connection: close\r\n");
+        out.append("\r\n");
+        return out.toString();
+    }
+
+    private static String rewriteAbsoluteUrl(String value, String upHost, String loopHost) {
+        if (value == null) {
+            return "";
+        }
+        String v = value;
+        v = v.replace("http://" + upHost, "http://" + loopHost);
+        v = v.replace("https://" + upHost, "http://" + loopHost);
+        v = v.replace("http://" + upstreamHost + "/", "http://" + loopHost + "/");
+        return v;
+    }
+
+    private static String rewriteSetCookie(String cookie, String upHost, String loopHost) {
+        // Drop Domain= so the cookie defaults to the request host (127.0.0.1).
+        StringBuilder sb = new StringBuilder();
+        String[] parts = cookie.split(";");
+        for (int i = 0; i < parts.length; i++) {
+            String part = parts[i].trim();
+            if (part.regionMatches(true, 0, "Domain=", 0, 7)
+                    || part.regionMatches(true, 0, "Domain =", 0, 8)) {
+                continue;
+            }
+            if (sb.length() > 0) {
+                sb.append("; ");
+            }
+            sb.append(part);
+        }
+        return sb.toString();
+    }
+
+    private static void copyFixed(InputStream in, OutputStream out, int remaining) throws IOException {
+        byte[] buf = new byte[16 * 1024];
+        while (remaining > 0) {
+            int n = in.read(buf, 0, Math.min(buf.length, remaining));
+            if (n < 0) {
+                break;
+            }
+            out.write(buf, 0, n);
+            out.flush();
+            remaining -= n;
+        }
+    }
+
+    private static void copyChunkedRemainder(InputStream in, OutputStream out, byte[] prefix)
+            throws IOException {
+        // prefix already written; continue until we observe a terminal chunk or EOF.
+        ByteArrayOutputStream window = new ByteArrayOutputStream();
+        if (prefix != null && prefix.length > 0) {
+            window.write(prefix);
+        }
+        byte[] buf = new byte[16 * 1024];
+        while (true) {
+            if (chunkedComplete(window.toByteArray(), 0)) {
+                return;
+            }
+            int n = in.read(buf);
+            if (n < 0) {
+                return;
+            }
+            out.write(buf, 0, n);
+            out.flush();
+            // Keep a trailing window for terminal-chunk detection only.
+            if (window.size() > 64) {
+                byte[] w = window.toByteArray();
+                window.reset();
+                window.write(w, Math.max(0, w.length - 64), Math.min(64, w.length));
+            }
+            window.write(buf, 0, n);
+        }
+    }
+
+    private static byte[] slice(byte[] data, int from) {
+        byte[] out = new byte[data.length - from];
+        System.arraycopy(data, from, out, 0, out.length);
+        return out;
     }
 
     private static void pipe(InputStream in, OutputStream out) {
@@ -210,7 +416,12 @@ final class LocalLoopbackProxy {
             return readChunkedBody(in, buf, bodyStart);
         }
         if (contentLength < 0) {
-            // no length (e.g. HTTP/1.0 close) — read until EOF
+            // GET/HEAD typically have no body and no length — stop at headers.
+            String method = firstLine(new String(all, 0, headerEnd, ASCII)).toUpperCase(Locale.US);
+            if (method.startsWith("GET ") || method.startsWith("HEAD ")
+                    || method.startsWith("OPTIONS ") || method.startsWith("DELETE ")) {
+                return trimTo(all, bodyStart);
+            }
             pipeRemaining(in, buf);
             return buf.toByteArray();
         }
@@ -226,9 +437,17 @@ final class LocalLoopbackProxy {
         return buf.toByteArray();
     }
 
+    private static byte[] trimTo(byte[] all, int length) {
+        if (all.length == length) {
+            return all;
+        }
+        byte[] out = new byte[length];
+        System.arraycopy(all, 0, out, 0, length);
+        return out;
+    }
+
     private static byte[] readChunkedBody(InputStream in, ByteArrayOutputStream buf, int bodyStart)
             throws IOException {
-        // buf already has headers + partial body; ensure we have full chunked stream ending in 0\r\n
         byte[] tmp = new byte[4096];
         while (true) {
             byte[] all = buf.toByteArray();
@@ -247,7 +466,6 @@ final class LocalLoopbackProxy {
     }
 
     private static boolean chunkedComplete(byte[] data, int bodyStart) {
-        // Look for a terminal "\r\n0\r\n" somewhere in the body (best-effort).
         byte[] end = new byte[]{'\r', '\n', '0', '\r', '\n'};
         return indexOfFrom(data, end, Math.max(0, bodyStart - 2)) >= 0
                 || indexOfFrom(data, new byte[]{'0', '\r', '\n', '\r', '\n'}, bodyStart) >= 0;
@@ -278,6 +496,26 @@ final class LocalLoopbackProxy {
         return -1;
     }
 
+    private static int parseStatusCode(String head) {
+        String line = firstLine(head);
+        String[] parts = line.split(" ");
+        if (parts.length >= 2) {
+            try {
+                return Integer.parseInt(parts[1]);
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        return -1;
+    }
+
+    private static String firstLine(String head) {
+        int nl = head.indexOf('\r');
+        if (nl < 0) {
+            nl = head.indexOf('\n');
+        }
+        return nl >= 0 ? head.substring(0, nl) : head;
+    }
+
     private static String headerText(byte[] message) {
         int headerEnd = indexOf(message, new byte[]{'\r', '\n', '\r', '\n'});
         if (headerEnd < 0) {
@@ -287,7 +525,7 @@ final class LocalLoopbackProxy {
     }
 
     private static boolean containsIgnoreCase(String hay, String needle) {
-        return hay.toLowerCase().contains(needle.toLowerCase());
+        return hay.toLowerCase(Locale.US).contains(needle.toLowerCase(Locale.US));
     }
 
     private static int indexOf(byte[] data, byte[] pattern) {

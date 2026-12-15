@@ -19,6 +19,7 @@ import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
+import android.webkit.CookieManager;
 import android.webkit.SslErrorHandler;
 import android.webkit.ValueCallback;
 import android.webkit.WebResourceError;
@@ -48,9 +49,11 @@ public class KioskActivity extends Activity {
     private static final String HERMES_LAN_HOST = "10.20.30.205";
     private static final int HERMES_LAN_PORT = 9120;
     private static final String HERMES_USER = "admin";
-    // Provision on the board; do not commit real passwords.
+    // Provision on the board via /data/local/tmp/hermes-pass; do not commit real passwords.
     private static final String HERMES_PASS = "";
     private static final long LOAD_WATCHDOG_MS = 15000L;
+    private static final long PROXY_READY_MS = 3000L;
+    private static final int DOM_PROBE_MAX = 8;
 
     private static final class AppEntry {
         final String id;
@@ -86,6 +89,7 @@ public class KioskActivity extends Activity {
     private boolean mainFrameFailed;
     private boolean kioskLocked = true;
     private boolean hermesLoginAttempted;
+    private int hermesBlankRetries;
     private ConnectivityManager.NetworkCallback networkCallback;
     private final Button[] appButtons = new Button[APPS.length];
 
@@ -238,6 +242,7 @@ public class KioskActivity extends Activity {
         webViewStarted = false;
         mainFrameFailed = false;
         hermesLoginAttempted = false;
+        hermesBlankRetries = 0;
         highlightActiveApp();
         status.setVisibility(View.VISIBLE);
         status.setText("Loading " + app.label);
@@ -304,19 +309,24 @@ public class KioskActivity extends Activity {
             status.setText("Signing in to Hermes");
             LocalLoopbackProxy.start(HERMES_LAN_HOST, HERMES_LAN_PORT);
             final String hermesTarget = HERMES_URL;
-            HermesAutoLogin.signInAsync(HERMES_LAN_HOST, HERMES_LAN_PORT, HERMES_USER, HERMES_PASS,
+            final String hermesPass = HermesAutoLogin.resolvePassword(HERMES_PASS);
+            HermesAutoLogin.signInAsync(HERMES_LAN_HOST, HERMES_LAN_PORT, HERMES_USER, hermesPass,
                     new HermesAutoLogin.Callback() {
                         @Override
                         public void onDone(boolean signedIn) {
                             if (isFinishing() || !"hermes".equals(activeAppId)) {
                                 return;
                             }
+                            if (!LocalLoopbackProxy.awaitReady(PROXY_READY_MS)) {
+                                android.util.Log.w("BoardfarmKiosk", "loopback proxy not ready");
+                            }
                             activeUrl = hermesTarget;
                             hermesLoginAttempted = signedIn;
                             status.setText("Loading Hermes");
                             android.util.Log.i("BoardfarmKiosk", "load Hermes signedIn="
                                     + signedIn + " url=" + hermesTarget);
-                            webView.stopLoading();
+                            // Avoid stopLoading(): it can leave the document as about:blank
+                            // while onPageFinished still reports the target URL.
                             webView.loadUrl(hermesTarget);
                             armLoadWatchdog();
                         }
@@ -332,12 +342,16 @@ public class KioskActivity extends Activity {
         if (webView != null) {
             return;
         }
+        WebView.setWebContentsDebuggingEnabled(true);
         webView = new WebView(this);
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT);
         lp.topMargin = dp(52);
         root.addView(webView, 0, lp);
+        CookieManager cookies = CookieManager.getInstance();
+        cookies.setAcceptCookie(true);
+        cookies.setAcceptThirdPartyCookies(webView, true);
         WebViewTune.apply(webView);
         MicAccess.attach(webView);
         webView.setWebViewClient(new WebViewClient() {
@@ -357,19 +371,14 @@ public class KioskActivity extends Activity {
                 maybeAutoLogin(view, url);
                 if (url.startsWith(DASHBOARD_URL) || url.contains(":4000/")) {
                     view.evaluateJavascript(WebViewTune.DASHBOARD_PERF_JS, null);
+                    markPageReady();
+                    return;
                 }
-                pageReady = true;
-                status.setVisibility(View.GONE);
-                handler.removeCallbacks(loadWatchdog);
-                view.evaluateJavascript(
-                        "(function(){return location.href+' | '+document.title+' | '"
-                                + "+(document.body?document.body.innerText.slice(0,120):'');})();",
-                        new ValueCallback<String>() {
-                            @Override
-                            public void onReceiveValue(String value) {
-                                android.util.Log.i("BoardfarmKiosk", "dom=" + value);
-                            }
-                        });
+                if ("hermes".equals(activeAppId)) {
+                    probeHermesDocument(view, 0);
+                    return;
+                }
+                markPageReady();
             }
 
             @Override
@@ -396,8 +405,12 @@ public class KioskActivity extends Activity {
             @Override
             public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
                 if (isActiveMainFrame(request)) {
+                    String desc = error != null && error.getDescription() != null
+                            ? error.getDescription().toString() : "?";
+                    int code = error != null ? error.getErrorCode() : -1;
+                    android.util.Log.e("BoardfarmKiosk", "mainFrame error code=" + code
+                            + " desc=" + desc + " url=" + request.getUrl());
                     mainFrameFailed = true;
-                    view.stopLoading();
                     retry();
                 }
             }
@@ -406,12 +419,70 @@ public class KioskActivity extends Activity {
             public void onReceivedHttpError(WebView view, WebResourceRequest request, WebResourceResponse errorResponse) {
                 if (isActiveMainFrame(request)
                         && errorResponse != null && errorResponse.getStatusCode() >= 500) {
+                    android.util.Log.e("BoardfarmKiosk", "mainFrame HTTP "
+                            + errorResponse.getStatusCode() + " url=" + request.getUrl());
                     mainFrameFailed = true;
-                    view.stopLoading();
                     retry();
                 }
             }
         });
+    }
+
+    private void markPageReady() {
+        pageReady = true;
+        status.setVisibility(View.GONE);
+        handler.removeCallbacks(loadWatchdog);
+    }
+
+    private void probeHermesDocument(final WebView view, final int attempt) {
+        if (view == null || isFinishing() || !"hermes".equals(activeAppId)) {
+            return;
+        }
+        view.evaluateJavascript(
+                "(function(){return location.href+' | '+document.title+' | '"
+                        + "+(document.body?document.body.innerText.slice(0,160):'');})();",
+                new ValueCallback<String>() {
+                    @Override
+                    public void onReceiveValue(String value) {
+                        android.util.Log.i("BoardfarmKiosk", "dom try=" + attempt + " value=" + value);
+                        if (value != null && value.contains("about:blank") && attempt + 1 < DOM_PROBE_MAX) {
+                            handler.postDelayed(new Runnable() {
+                                @Override
+                                public void run() {
+                                    probeHermesDocument(view, attempt + 1);
+                                }
+                            }, 350);
+                            return;
+                        }
+                        if (value != null && value.contains("about:blank")) {
+                            hermesBlankRetries++;
+                            android.util.Log.e("BoardfarmKiosk", "Hermes document stayed about:blank retries="
+                                    + hermesBlankRetries);
+                            if (hermesBlankRetries >= 3) {
+                                status.setVisibility(View.VISIBLE);
+                                status.setText("Hermes blank (see log)");
+                                handler.removeCallbacks(loadWatchdog);
+                                return;
+                            }
+                            mainFrameFailed = true;
+                            pageReady = false;
+                            webViewStarted = false;
+                            status.setVisibility(View.VISIBLE);
+                            status.setText("Hermes blank — retrying");
+                            handler.postDelayed(new Runnable() {
+                                @Override
+                                public void run() {
+                                    if (!isFinishing() && "hermes".equals(activeAppId)) {
+                                        showActiveApp();
+                                    }
+                                }
+                            }, 800);
+                            return;
+                        }
+                        hermesBlankRetries = 0;
+                        markPageReady();
+                    }
+                });
     }
 
     @Override
@@ -491,7 +562,7 @@ public class KioskActivity extends Activity {
                         + "var f=document.querySelector('form.provider-form[data-provider=basic]');"
                         + "if(!u||!p||!f){return 'no-form';}"
                         + "u.value=" + jsString(HERMES_USER) + ";"
-                        + "p.value=" + jsString(HERMES_PASS) + ";"
+                        + "p.value=" + jsString(HermesAutoLogin.resolvePassword(HERMES_PASS)) + ";"
                         + "u.dispatchEvent(new Event('input',{bubbles:true}));"
                         + "p.dispatchEvent(new Event('input',{bubbles:true}));"
                         + "f.dispatchEvent(new Event('submit',{cancelable:true,bubbles:true}));"

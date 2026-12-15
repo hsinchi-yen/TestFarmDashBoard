@@ -319,13 +319,17 @@ public class HermesActivity extends Activity {
         status.setVisibility(View.VISIBLE);
         status.setText("Signing in to Hermes");
         LocalLoopbackProxy.start(activeHost, HostReachHelper.PORT);
+        final String pass = HermesAutoLogin.resolvePassword(LOGIN_PASS);
         // Prefer API login + cookies so the first paint is already authenticated.
-        HermesAutoLogin.signInAsync(activeHost, HostReachHelper.PORT, LOGIN_USER, LOGIN_PASS,
+        HermesAutoLogin.signInAsync(activeHost, HostReachHelper.PORT, LOGIN_USER, pass,
                 new HermesAutoLogin.Callback() {
                     @Override
                     public void onDone(boolean signedIn) {
                         if (isFinishing()) {
                             return;
+                        }
+                        if (!LocalLoopbackProxy.awaitReady(3000L)) {
+                            android.util.Log.w("HermesAgent", "loopback proxy not ready");
                         }
                         loginAttempted = signedIn;
                         status.setText(signedIn ? "Loading Hermes" : "Loading " + currentAppLabel());
@@ -342,12 +346,14 @@ public class HermesActivity extends Activity {
         if (webView != null) {
             return;
         }
+        WebView.setWebContentsDebuggingEnabled(true);
         webView = new WebView(this);
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT);
         lp.topMargin = dp(52);
         root.addView(webView, 0, lp);
+        CookieManager.getInstance().setAcceptCookie(true);
         CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true);
         WebViewTune.apply(webView);
         MicAccess.attach(webView);
@@ -426,7 +432,7 @@ public class HermesActivity extends Activity {
                         + "var f=document.querySelector('form.provider-form[data-provider=basic]');"
                         + "if(!u||!p||!f){return 'no-form';}"
                         + "u.value=" + jsString(LOGIN_USER) + ";"
-                        + "p.value=" + jsString(LOGIN_PASS) + ";"
+                        + "p.value=" + jsString(HermesAutoLogin.resolvePassword(LOGIN_PASS)) + ";"
                         + "u.dispatchEvent(new Event('input',{bubbles:true}));"
                         + "p.dispatchEvent(new Event('input',{bubbles:true}));"
                         + "fetch('/auth/password-login',{method:'POST',headers:{'Content-Type':'application/json'},"

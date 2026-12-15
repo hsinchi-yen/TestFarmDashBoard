@@ -8,6 +8,8 @@ import android.webkit.CookieManager;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileInputStream;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
@@ -18,12 +20,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-/**
- * Logs into Hermes with the lab credentials and seeds the WebView cookie jar
- * for the local HTTPS proxy origin, so the first page load is already signed in.
- */
 final class HermesAutoLogin {
     private static final String TAG = "HermesAutoLogin";
+    private static final String PASS_FILE = "/data/local/tmp/hermes-pass";
     private static final Handler main = new Handler(Looper.getMainLooper());
     private static final AtomicBoolean inFlight = new AtomicBoolean(false);
 
@@ -34,9 +33,45 @@ final class HermesAutoLogin {
     private HermesAutoLogin() {
     }
 
+    /** Prefer compile-time value; otherwise read device-local password file (not in git). */
+    static String resolvePassword(String compiled) {
+        if (compiled != null && compiled.length() > 0) {
+            return compiled;
+        }
+        try {
+            File file = new File(PASS_FILE);
+            if (!file.isFile()) {
+                return "";
+            }
+            FileInputStream in = new FileInputStream(file);
+            try {
+                byte[] buf = new byte[512];
+                int n = in.read(buf);
+                if (n <= 0) {
+                    return "";
+                }
+                return new String(buf, 0, n, StandardCharsets.UTF_8).trim();
+            } finally {
+                in.close();
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "pass file unreadable");
+            return "";
+        }
+    }
+
     static void signInAsync(final String upstreamHost, final int upstreamPort,
                             final String user, final String pass, final Callback callback) {
         if (!inFlight.compareAndSet(false, true)) {
+            // Another login is running; still unblock the WebView load path.
+            main.post(new Runnable() {
+                @Override
+                public void run() {
+                    if (callback != null) {
+                        callback.onDone(false);
+                    }
+                }
+            });
             return;
         }
         new Thread(new Runnable() {
@@ -44,7 +79,11 @@ final class HermesAutoLogin {
             public void run() {
                 boolean ok = false;
                 try {
-                    ok = signInOnce(upstreamHost, upstreamPort, user, pass);
+                    if (pass == null || pass.length() == 0) {
+                        Log.w(TAG, "no password provisioned (set " + PASS_FILE + ")");
+                    } else {
+                        ok = signInOnce(upstreamHost, upstreamPort, user, pass);
+                    }
                 } catch (Exception e) {
                     Log.w(TAG, "login failed: " + e.getMessage());
                 } finally {
@@ -109,6 +148,7 @@ final class HermesAutoLogin {
                         continue;
                     }
                     cookies.setCookie("http://" + host + ":" + port + "/", pair);
+                    // Also seed the local HTTPS proxy origin used by the WebView.
                     cookies.setCookie(LocalLoopbackProxy.localOrigin() + "/", pair);
                 }
             }
