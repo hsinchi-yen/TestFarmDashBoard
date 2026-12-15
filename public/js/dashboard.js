@@ -3,8 +3,10 @@ document.addEventListener('DOMContentLoaded', init);
 /* ------------------------------------------------------------------ *
  * Constants
  * ------------------------------------------------------------------ */
-const DATA_REFRESH_MS = 10000;      // near-real-time display with half the request rate
-const TICK_MS = 30000;              // refresh of relative times / highlight state
+// Android System WebView on the panel SoC spends less time thrashing if we poll less often.
+const IS_ANDROID_WEBVIEW = /; wv\)/i.test(navigator.userAgent);
+let DATA_REFRESH_MS = IS_ANDROID_WEBVIEW ? 20000 : 10000;
+const TICK_MS = IS_ANDROID_WEBVIEW ? 60000 : 30000;
 const IDLE_RESUME_MS = 60000;       // resume auto-rotation this long after user input
 const DEFAULT_ROTATE_SEC = 30;
 const RECENT_HIGHLIGHT_MS = 8 * 60 * 60 * 1000;  // blink the newest finished test for 8h
@@ -190,6 +192,9 @@ function isAnyModalOpen() {
  * Bootstrap
  * ------------------------------------------------------------------ */
 async function init() {
+  if (IS_ANDROID_WEBVIEW) {
+    document.documentElement.classList.add('kiosk-webview');
+  }
   initTheme();
   dom.themeToggle.addEventListener('click', toggleTheme);
 
@@ -1622,7 +1627,8 @@ function drawTrendChart(canvas, builds, palette) {
   const cssHeight = canvas.clientHeight;
   if (!cssWidth || !cssHeight) return;
 
-  const dpr = window.devicePixelRatio || 1;
+  // Cap DPR on Android WebView — full-DPR canvases thrash the i.MX8MP GPU.
+  const dpr = IS_ANDROID_WEBVIEW ? 1 : (window.devicePixelRatio || 1);
   const targetW = Math.round(cssWidth * dpr);
   const targetH = Math.round(cssHeight * dpr);
   if (canvas.width !== targetW || canvas.height !== targetH) {

@@ -32,14 +32,16 @@
       <button id="active-runs-chip" class="runs-chip" type="button" style="display:none"></button>
     </div>
     <div class="toolbar__right">
-      <span id="current-date" class="current-date"></span>
       <span id="ai-status-chip" class="ai-status-chip ai-status-chip--unknown" title="AI model status">
         <span class="ai-status-chip__dot" aria-hidden="true"></span>
         <span class="ai-status-chip__label">AI: --</span>
       </span>
       <button id="theme-toggle" class="icon-btn" title="Toggle theme">🌓</button>
       <a href="/config.html" class="icon-btn" title="Settings">⚙️</a>
-      <span class="last-updated"></span>
+      <div class="toolbar__clock">
+        <span id="current-date" class="current-date"></span>
+        <span class="last-updated"></span>
+      </div>
     </div>
   </header>
 
