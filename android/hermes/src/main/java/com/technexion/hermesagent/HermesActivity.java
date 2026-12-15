@@ -3,6 +3,7 @@ package com.technexion.hermesagent;
 import android.app.Activity;
 import android.app.admin.DevicePolicyManager;
 import android.content.ComponentName;
+import android.content.pm.ApplicationInfo;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -357,7 +358,10 @@ public class HermesActivity extends Activity {
         if (webView != null) {
             return;
         }
-        WebView.setWebContentsDebuggingEnabled(true);
+        // CDP only when the APK is marked debuggable (no Gradle BuildConfig in this tree).
+        if ((getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+            WebView.setWebContentsDebuggingEnabled(true);
+        }
         webView = new WebView(this);
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
