@@ -9,6 +9,7 @@ import android.graphics.drawable.GradientDrawable;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.http.SslError;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -19,6 +20,7 @@ import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.webkit.SslErrorHandler;
+import android.webkit.ValueCallback;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
@@ -39,8 +41,8 @@ public class KioskActivity extends Activity {
             "http://" + WifiBootHelper.HOST + ":" + WifiBootHelper.PORT + "/";
     private static final String CONFIG_URL =
             "http://" + WifiBootHelper.HOST + ":" + WifiBootHelper.PORT + "/config.html";
-    /** Hermes via local HTTPS proxy so WebView mic (getUserMedia) is allowed. */
-    private static final String HERMES_URL = LocalHttpsProxy.localOrigin() + "/";
+    /** Hermes over the lab LAN HTTP origin (cookies seeded before first load). */
+    private static final String HERMES_URL = "http://10.20.30.205:9120/";
     private static final String HERMES_USER = "admin";
     // Provision on the board; do not commit real passwords.
     private static final String HERMES_PASS = "";
@@ -132,16 +134,18 @@ public class KioskActivity extends Activity {
         WifiBootHelper.setListener(this::showActiveApp);
         WifiBootHelper.startAsync(this);
         watchNetwork();
-        getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
-                OnBackInvokedDispatcher.PRIORITY_DEFAULT,
-                new OnBackInvokedCallback() {
-                    @Override
-                    public void onBackInvoked() {
-                        if (webView != null && webView.canGoBack()) {
-                            webView.goBack();
+        if (Build.VERSION.SDK_INT >= 33) {
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                    OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                    new OnBackInvokedCallback() {
+                        @Override
+                        public void onBackInvoked() {
+                            if (webView != null && webView.canGoBack()) {
+                                webView.goBack();
+                            }
                         }
-                    }
-                });
+                    });
+        }
     }
 
     private void buildChrome() {
@@ -295,17 +299,18 @@ public class KioskActivity extends Activity {
         if ("hermes".equals(activeAppId)) {
             status.setVisibility(View.VISIBLE);
             status.setText("Signing in to Hermes");
+            final String hermesTarget = HERMES_URL;
             HermesAutoLogin.signInAsync("10.20.30.205", 9120, HERMES_USER, HERMES_PASS,
                     new HermesAutoLogin.Callback() {
                         @Override
                         public void onDone(boolean signedIn) {
-                            if (isFinishing()) {
+                            if (isFinishing() || !"hermes".equals(activeAppId)) {
                                 return;
                             }
+                            activeUrl = hermesTarget;
                             hermesLoginAttempted = signedIn;
                             status.setText("Loading Hermes");
-                            // Prefer the LAN origin after cookies are seeded so the SPA renders.
-                            webView.loadUrl("http://10.20.30.205:9120/");
+                            webView.loadUrl(hermesTarget);
                             armLoadWatchdog();
                         }
                     });
@@ -353,9 +358,9 @@ public class KioskActivity extends Activity {
 
             @Override
             public void onReceivedSslError(WebView view, SslErrorHandler handler, SslError error) {
-                // Local Hermes HTTPS proxy uses an embedded self-signed cert.
+                // Lab kiosk loads HTTP LAN origins only; never bypass TLS for arbitrary hosts.
                 if (handler != null) {
-                    handler.proceed();
+                    handler.cancel();
                 }
             }
 
@@ -371,7 +376,9 @@ public class KioskActivity extends Activity {
             @Override
             public void onReceivedHttpError(WebView view, WebResourceRequest request, WebResourceResponse errorResponse) {
                 if (isActiveMainFrame(request)
-                        && errorResponse != null && errorResponse.getStatusCode() >= 400) {
+                        && errorResponse != null && errorResponse.getStatusCode() >= 500) {
+                    mainFrameFailed = true;
+                    view.stopLoading();
                     retry();
                 }
             }
@@ -433,30 +440,58 @@ public class KioskActivity extends Activity {
                 && request.getUrl().toString().startsWith(activeOrigin());
     }
 
-    private void maybeAutoLogin(WebView view, String url) {
+    private void maybeAutoLogin(final WebView view, String url) {
         if (hermesLoginAttempted || !"hermes".equals(activeAppId) || url == null) {
             return;
         }
-        if (!(url.contains("/login")
-                || url.endsWith(":9120/") || url.endsWith(":9120")
-                || url.endsWith(":9443/") || url.endsWith(":9443")
-                || (url.startsWith(LocalHttpsProxy.localOrigin()) && !url.contains("/#/")))) {
+        if (!url.contains("/login")) {
             return;
         }
-        hermesLoginAttempted = true;
-        String js = "(function(){"
-                + "var u=document.querySelector('input[name=username]');"
-                + "var p=document.querySelector('input[name=password]');"
-                + "var f=document.querySelector('form.provider-form[data-provider=basic]');"
-                + "if(!u||!p||!f){return 'no-form';}"
-                + "u.value='" + HERMES_USER + "';"
-                + "p.value='" + HERMES_PASS + "';"
-                + "u.dispatchEvent(new Event('input',{bubbles:true}));"
-                + "p.dispatchEvent(new Event('input',{bubbles:true}));"
-                + "f.dispatchEvent(new Event('submit',{cancelable:true,bubbles:true}));"
-                + "return 'submitted';"
-                + "})();";
-        view.evaluateJavascript(js, null);
+        final int[] attempt = new int[]{0};
+        final Runnable[] box = new Runnable[1];
+        box[0] = new Runnable() {
+            @Override
+            public void run() {
+                if (view == null || isFinishing() || !"hermes".equals(activeAppId)) {
+                    return;
+                }
+                attempt[0]++;
+                String js = "(function(){"
+                        + "var u=document.querySelector('input[name=username]');"
+                        + "var p=document.querySelector('input[name=password]');"
+                        + "var f=document.querySelector('form.provider-form[data-provider=basic]');"
+                        + "if(!u||!p||!f){return 'no-form';}"
+                        + "u.value=" + jsString(HERMES_USER) + ";"
+                        + "p.value=" + jsString(HERMES_PASS) + ";"
+                        + "u.dispatchEvent(new Event('input',{bubbles:true}));"
+                        + "p.dispatchEvent(new Event('input',{bubbles:true}));"
+                        + "f.dispatchEvent(new Event('submit',{cancelable:true,bubbles:true}));"
+                        + "return 'submitted';"
+                        + "})();";
+                view.evaluateJavascript(js, new ValueCallback<String>() {
+                    @Override
+                    public void onReceiveValue(String value) {
+                        if (value != null && value.contains("submitted")) {
+                            hermesLoginAttempted = true;
+                            return;
+                        }
+                        if (attempt[0] < 8) {
+                            handler.postDelayed(box[0], 400);
+                        } else {
+                            hermesLoginAttempted = true;
+                        }
+                    }
+                });
+            }
+        };
+        handler.post(box[0]);
+    }
+
+    private static String jsString(String value) {
+        if (value == null) {
+            return "''";
+        }
+        return "'" + value.replace("\\", "\\\\").replace("'", "\\'").replace("\n", "\\n").replace("\r", "") + "'";
     }
 
     private static boolean isUnreachableFontHost(String host) {
@@ -502,22 +537,36 @@ public class KioskActivity extends Activity {
     }
 
     private void hideSystemBars() {
-        getWindow().setDecorFitsSystemWindows(false);
-        WindowInsetsController controller = getWindow().getInsetsController();
-        if (controller == null) {
+        if (Build.VERSION.SDK_INT >= 30) {
+            getWindow().setDecorFitsSystemWindows(false);
+            WindowInsetsController controller = getWindow().getInsetsController();
+            if (controller == null) {
+                return;
+            }
+            controller.hide(WindowInsets.Type.statusBars() | WindowInsets.Type.navigationBars());
+            controller.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
             return;
         }
-        controller.hide(WindowInsets.Type.statusBars() | WindowInsets.Type.navigationBars());
-        controller.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+        View decor = getWindow().getDecorView();
+        decor.setSystemUiVisibility(View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                | View.SYSTEM_UI_FLAG_FULLSCREEN
+                | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
     }
 
     private void showSystemBars() {
-        getWindow().setDecorFitsSystemWindows(true);
-        WindowInsetsController controller = getWindow().getInsetsController();
-        if (controller == null) {
+        if (Build.VERSION.SDK_INT >= 30) {
+            getWindow().setDecorFitsSystemWindows(true);
+            WindowInsetsController controller = getWindow().getInsetsController();
+            if (controller == null) {
+                return;
+            }
+            controller.show(WindowInsets.Type.statusBars() | WindowInsets.Type.navigationBars());
             return;
         }
-        controller.show(WindowInsets.Type.statusBars() | WindowInsets.Type.navigationBars());
+        getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_VISIBLE);
     }
 
     private void watchNetwork() {

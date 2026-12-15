@@ -87,7 +87,8 @@ final class HermesAutoLogin {
         int code = conn.getResponseCode();
         InputStream stream = code >= 200 && code < 400 ? conn.getInputStream() : conn.getErrorStream();
         String response = readAll(stream);
-        Log.i(TAG, "login HTTP " + code + " body=" + response);
+        // Do not log response bodies — they can include session material.
+        Log.i(TAG, "login HTTP " + code);
 
         Map<String, List<String>> headers = conn.getHeaderFields();
         CookieManager cookies = CookieManager.getInstance();
@@ -104,7 +105,6 @@ final class HermesAutoLogin {
                         continue;
                     }
                     cookies.setCookie("http://" + host + ":" + port + "/", pair);
-                    cookies.setCookie(LocalHttpsProxy.localOrigin() + "/", pair);
                 }
             }
         }

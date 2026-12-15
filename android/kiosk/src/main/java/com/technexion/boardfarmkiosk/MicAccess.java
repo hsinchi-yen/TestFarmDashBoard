@@ -5,6 +5,7 @@ import android.app.Activity;
 import android.app.admin.DevicePolicyManager;
 import android.content.ComponentName;
 import android.content.pm.PackageManager;
+import android.net.Uri;
 import android.os.Build;
 import android.webkit.PermissionRequest;
 import android.webkit.WebChromeClient;
@@ -13,15 +14,21 @@ import android.webkit.WebView;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
 
 /**
- * Lets the Boardfarm WebView use the Hermes page microphone over HTTP LAN origins.
+ * Lets the Boardfarm WebView use the Hermes page microphone over known lab HTTP origins.
  */
 final class MicAccess {
     private static final String[] ORIGINS = new String[]{
             "http://10.20.30.205:9120",
             "http://10.88.95.1:9120",
     };
+    private static final Set<String> ALLOWED = new HashSet<String>(Arrays.asList(ORIGINS));
     private static final int REQ_MIC = 4401;
 
     private MicAccess() {
@@ -80,22 +87,30 @@ final class MicAccess {
                     return;
                 }
                 try {
+                    Uri origin = request.getOrigin();
+                    String originStr = origin == null ? null : origin.toString();
+                    if (originStr != null && originStr.endsWith("/")) {
+                        originStr = originStr.substring(0, originStr.length() - 1);
+                    }
+                    if (originStr == null || !ALLOWED.contains(originStr)) {
+                        request.deny();
+                        return;
+                    }
                     String[] resources = request.getResources();
                     if (resources == null || resources.length == 0) {
                         request.deny();
                         return;
                     }
-                    boolean wantsAudio = false;
+                    List<String> granted = new ArrayList<String>();
                     for (String resource : resources) {
                         if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(resource)) {
-                            wantsAudio = true;
-                            break;
+                            granted.add(resource);
                         }
                     }
-                    if (wantsAudio) {
-                        request.grant(resources);
-                    } else {
+                    if (granted.isEmpty()) {
                         request.deny();
+                    } else {
+                        request.grant(granted.toArray(new String[granted.size()]));
                     }
                 } catch (Exception e) {
                     try {

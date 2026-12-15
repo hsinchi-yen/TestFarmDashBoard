@@ -1,9 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
-    <base-config cleartextTrafficPermitted="true">
+    <!-- Cleartext is limited to known lab LAN hosts; system CAs only. -->
+    <base-config cleartextTrafficPermitted="false">
         <trust-anchors>
             <certificates src="system" />
-            <certificates src="@raw/hermes_proxy_cert" />
         </trust-anchors>
     </base-config>
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">10.20.30.205</domain>
+        <domain includeSubdomains="false">10.88.95.1</domain>
+        <domain includeSubdomains="false">10.20.30.23</domain>
+    </domain-config>
 </network-security-config>

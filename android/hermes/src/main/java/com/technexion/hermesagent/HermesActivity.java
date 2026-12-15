@@ -9,6 +9,7 @@ import android.graphics.drawable.GradientDrawable;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.http.SslError;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -126,16 +127,18 @@ public class HermesActivity extends Activity {
         });
         HostReachHelper.startAsync(this);
         watchNetwork();
-        getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
-                OnBackInvokedDispatcher.PRIORITY_DEFAULT,
-                new OnBackInvokedCallback() {
-                    @Override
-                    public void onBackInvoked() {
-                        if (webView != null && webView.canGoBack()) {
-                            webView.goBack();
+        if (Build.VERSION.SDK_INT >= 33) {
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                    OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                    new OnBackInvokedCallback() {
+                        @Override
+                        public void onBackInvoked() {
+                            if (webView != null && webView.canGoBack()) {
+                                webView.goBack();
+                            }
                         }
-                    }
-                });
+                    });
+        }
     }
 
     private String activeUrl() {
@@ -372,8 +375,9 @@ public class HermesActivity extends Activity {
 
             @Override
             public void onReceivedSslError(WebView view, SslErrorHandler handler, SslError error) {
+                // Hermes UI is loaded over lab HTTP; do not bypass TLS for other hosts.
                 if (handler != null) {
-                    handler.proceed();
+                    handler.cancel();
                 }
             }
 
@@ -390,6 +394,8 @@ public class HermesActivity extends Activity {
             public void onReceivedHttpError(WebView view, WebResourceRequest request, WebResourceResponse errorResponse) {
                 if (isActiveMainFrame(request)
                         && errorResponse != null && errorResponse.getStatusCode() >= 500) {
+                    mainFrameFailed = true;
+                    view.stopLoading();
                     retry();
                 }
             }
@@ -535,22 +541,36 @@ public class HermesActivity extends Activity {
     }
 
     private void hideSystemBars() {
-        getWindow().setDecorFitsSystemWindows(false);
-        WindowInsetsController controller = getWindow().getInsetsController();
-        if (controller == null) {
+        if (Build.VERSION.SDK_INT >= 30) {
+            getWindow().setDecorFitsSystemWindows(false);
+            WindowInsetsController controller = getWindow().getInsetsController();
+            if (controller == null) {
+                return;
+            }
+            controller.hide(WindowInsets.Type.statusBars() | WindowInsets.Type.navigationBars());
+            controller.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
             return;
         }
-        controller.hide(WindowInsets.Type.statusBars() | WindowInsets.Type.navigationBars());
-        controller.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+        View decor = getWindow().getDecorView();
+        decor.setSystemUiVisibility(View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                | View.SYSTEM_UI_FLAG_FULLSCREEN
+                | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
     }
 
     private void showSystemBars() {
-        getWindow().setDecorFitsSystemWindows(true);
-        WindowInsetsController controller = getWindow().getInsetsController();
-        if (controller == null) {
+        if (Build.VERSION.SDK_INT >= 30) {
+            getWindow().setDecorFitsSystemWindows(true);
+            WindowInsetsController controller = getWindow().getInsetsController();
+            if (controller == null) {
+                return;
+            }
+            controller.show(WindowInsets.Type.statusBars() | WindowInsets.Type.navigationBars());
             return;
         }
-        controller.show(WindowInsets.Type.statusBars() | WindowInsets.Type.navigationBars());
+        getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_VISIBLE);
     }
 
     private void watchNetwork() {
