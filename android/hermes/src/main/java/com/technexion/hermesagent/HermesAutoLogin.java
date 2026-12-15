@@ -1,0 +1,146 @@
+package com.technexion.hermesagent;
+
+import android.os.Handler;
+import android.os.Looper;
+import android.util.Log;
+import android.webkit.CookieManager;
+
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+/**
+ * Logs into Hermes with the lab credentials and seeds the WebView cookie jar
+ * for the local HTTPS proxy origin, so the first page load is already signed in.
+ */
+final class HermesAutoLogin {
+    private static final String TAG = "HermesAutoLogin";
+    private static final Handler main = new Handler(Looper.getMainLooper());
+    private static final AtomicBoolean inFlight = new AtomicBoolean(false);
+
+    interface Callback {
+        void onDone(boolean signedIn);
+    }
+
+    private HermesAutoLogin() {
+    }
+
+    static void signInAsync(final String upstreamHost, final int upstreamPort,
+                            final String user, final String pass, final Callback callback) {
+        if (!inFlight.compareAndSet(false, true)) {
+            return;
+        }
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                boolean ok = false;
+                try {
+                    ok = signInOnce(upstreamHost, upstreamPort, user, pass);
+                } catch (Exception e) {
+                    Log.w(TAG, "login failed: " + e.getMessage());
+                } finally {
+                    inFlight.set(false);
+                    final boolean signedIn = ok;
+                    main.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (callback != null) {
+                                callback.onDone(signedIn);
+                            }
+                        }
+                    });
+                }
+            }
+        }, "hermes-auto-login").start();
+    }
+
+    private static boolean signInOnce(String host, int port, String user, String pass) throws Exception {
+        URL url = new URL("http://" + host + ":" + port + "/auth/password-login");
+        HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+        conn.setConnectTimeout(5000);
+        conn.setReadTimeout(8000);
+        conn.setRequestMethod("POST");
+        conn.setDoOutput(true);
+        conn.setInstanceFollowRedirects(false);
+        conn.setRequestProperty("Content-Type", "application/json");
+        conn.setRequestProperty("Accept", "application/json");
+
+        JSONObject body = new JSONObject();
+        body.put("provider", "basic");
+        body.put("username", user);
+        body.put("password", pass);
+        body.put("next", "/");
+        byte[] payload = body.toString().getBytes(StandardCharsets.UTF_8);
+        conn.setRequestProperty("Content-Length", String.valueOf(payload.length));
+        OutputStream os = conn.getOutputStream();
+        try {
+            os.write(payload);
+        } finally {
+            os.close();
+        }
+
+        int code = conn.getResponseCode();
+        InputStream stream = code >= 200 && code < 400 ? conn.getInputStream() : conn.getErrorStream();
+        String response = readAll(stream);
+        Log.i(TAG, "login HTTP " + code + " body=" + response);
+
+        Map<String, List<String>> headers = conn.getHeaderFields();
+        CookieManager cookies = CookieManager.getInstance();
+        cookies.setAcceptCookie(true);
+        if (headers != null) {
+            for (Map.Entry<String, List<String>> entry : headers.entrySet()) {
+                String key = entry.getKey();
+                if (key == null || !key.equalsIgnoreCase("Set-Cookie")) {
+                    continue;
+                }
+                for (String raw : entry.getValue()) {
+                    String pair = cookiePair(raw);
+                    if (pair == null) {
+                        continue;
+                    }
+                    // Seed both the upstream host and the local HTTPS proxy origin.
+                    cookies.setCookie("http://" + host + ":" + port + "/", pair);
+                    cookies.setCookie(LocalHttpsProxy.localOrigin() + "/", pair);
+                }
+            }
+        }
+        cookies.flush();
+        return code >= 200 && code < 300 && response != null && response.contains("\"ok\"");
+    }
+
+    private static String cookiePair(String setCookie) {
+        if (setCookie == null || setCookie.length() == 0) {
+            return null;
+        }
+        int semi = setCookie.indexOf(';');
+        String pair = semi >= 0 ? setCookie.substring(0, semi) : setCookie;
+        pair = pair.trim();
+        return pair.length() == 0 ? null : pair;
+    }
+
+    private static String readAll(InputStream stream) throws Exception {
+        if (stream == null) {
+            return "";
+        }
+        BufferedReader reader = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8));
+        try {
+            StringBuilder sb = new StringBuilder();
+            String line;
+            while ((line = reader.readLine()) != null) {
+                sb.append(line);
+            }
+            return sb.toString();
+        } finally {
+            reader.close();
+        }
+    }
+}

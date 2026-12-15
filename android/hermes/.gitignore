@@ -1,0 +1,5 @@
+build/
+debug.keystore
+credentials.properties
+src/main/res/raw/*.p12
+src/main/res/raw/*.cer
