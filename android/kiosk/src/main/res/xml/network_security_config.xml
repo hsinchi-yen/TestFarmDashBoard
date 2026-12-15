@@ -1,12 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
-    <!-- Cleartext is limited to known lab LAN hosts; system CAs only. -->
     <base-config cleartextTrafficPermitted="false">
         <trust-anchors>
             <certificates src="system" />
         </trust-anchors>
     </base-config>
+    <!-- Lab LAN + Hermes loopback HTTP (mic needs 127.0.0.1). -->
     <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="false">localhost</domain>
         <domain includeSubdomains="false">10.20.30.205</domain>
         <domain includeSubdomains="false">10.88.95.1</domain>
         <domain includeSubdomains="false">10.20.30.23</domain>

@@ -98,6 +98,7 @@ public class HermesActivity extends Activity {
                 | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED);
         MicAccess.prepareWebViewFlags();
         MicAccess.requestRuntimePermission(this);
+        ProxyCaInstall.installIfOwner(this);
 
         root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
@@ -142,17 +143,16 @@ public class HermesActivity extends Activity {
     }
 
     private String activeUrl() {
-        // Use the LAN Hermes origin for the UI. Cookies are seeded for this host
-        // by HermesAutoLogin before the first load, so the app opens already signed in.
-        return "http://" + activeHost + ":" + HostReachHelper.PORT + activePath;
+        // Load through the local HTTPS proxy so getUserMedia / Dictate work.
+        return LocalLoopbackProxy.localOrigin() + activePath;
     }
 
     private String origin() {
-        return "http://" + activeHost + ":" + HostReachHelper.PORT;
+        return LocalLoopbackProxy.localOrigin();
     }
 
     private String homeUrl() {
-        return "http://" + activeHost + ":" + HostReachHelper.PORT + "/";
+        return LocalLoopbackProxy.localOrigin() + "/";
     }
 
     private void buildChrome() {
@@ -318,6 +318,7 @@ public class HermesActivity extends Activity {
         webViewStarted = true;
         status.setVisibility(View.VISIBLE);
         status.setText("Signing in to Hermes");
+        LocalLoopbackProxy.start(activeHost, HostReachHelper.PORT);
         // Prefer API login + cookies so the first paint is already authenticated.
         HermesAutoLogin.signInAsync(activeHost, HostReachHelper.PORT, LOGIN_USER, LOGIN_PASS,
                 new HermesAutoLogin.Callback() {
@@ -328,8 +329,6 @@ public class HermesActivity extends Activity {
                         }
                         loginAttempted = signedIn;
                         status.setText(signedIn ? "Loading Hermes" : "Loading " + currentAppLabel());
-                        // Open home after cookie login. If sign-in failed, / redirects to
-                        // /login and maybeAutoLogin fill the provisioned credentials.
                         String target = "login".equals(activeAppId)
                                 ? activeUrl()
                                 : homeUrl();
@@ -375,8 +374,13 @@ public class HermesActivity extends Activity {
 
             @Override
             public void onReceivedSslError(WebView view, SslErrorHandler handler, SslError error) {
-                // Hermes UI is loaded over lab HTTP; do not bypass TLS for other hosts.
-                if (handler != null) {
+                if (handler == null) {
+                    return;
+                }
+                String url = error != null ? error.getUrl() : null;
+                if (url != null && url.startsWith(LocalHttpsProxy.localOrigin())) {
+                    handler.proceed();
+                } else {
                     handler.cancel();
                 }
             }

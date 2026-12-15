@@ -109,6 +109,7 @@ final class HermesAutoLogin {
                         continue;
                     }
                     cookies.setCookie("http://" + host + ":" + port + "/", pair);
+                    cookies.setCookie(LocalLoopbackProxy.localOrigin() + "/", pair);
                 }
             }
         }

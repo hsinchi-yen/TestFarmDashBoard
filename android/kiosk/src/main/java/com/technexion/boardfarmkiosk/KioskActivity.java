@@ -41,8 +41,12 @@ public class KioskActivity extends Activity {
             "http://" + WifiBootHelper.HOST + ":" + WifiBootHelper.PORT + "/";
     private static final String CONFIG_URL =
             "http://" + WifiBootHelper.HOST + ":" + WifiBootHelper.PORT + "/config.html";
-    /** Hermes over the lab LAN HTTP origin (cookies seeded before first load). */
-    private static final String HERMES_URL = "http://10.20.30.205:9120/";
+    /**
+     * Hermes via 127.0.0.1 loopback (Hermes mic path) behind {@link LocalLoopbackProxy}.
+     */
+    private static final String HERMES_URL = LocalLoopbackProxy.localOrigin() + "/";
+    private static final String HERMES_LAN_HOST = "10.20.30.205";
+    private static final int HERMES_LAN_PORT = 9120;
     private static final String HERMES_USER = "admin";
     // Provision on the board; do not commit real passwords.
     private static final String HERMES_PASS = "";
@@ -111,8 +115,7 @@ public class KioskActivity extends Activity {
                 | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED);
         MicAccess.prepareWebViewFlags();
         MicAccess.requestRuntimePermission(this);
-        // Do not start the local HTTPS proxy unless a secure-context path is needed;
-        // keeping it off removes a permanent TLS accept loop on the panel SoC.
+        ProxyCaInstall.installIfOwner(this);
 
         root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
@@ -299,8 +302,9 @@ public class KioskActivity extends Activity {
         if ("hermes".equals(activeAppId)) {
             status.setVisibility(View.VISIBLE);
             status.setText("Signing in to Hermes");
+            LocalLoopbackProxy.start(HERMES_LAN_HOST, HERMES_LAN_PORT);
             final String hermesTarget = HERMES_URL;
-            HermesAutoLogin.signInAsync("10.20.30.205", 9120, HERMES_USER, HERMES_PASS,
+            HermesAutoLogin.signInAsync(HERMES_LAN_HOST, HERMES_LAN_PORT, HERMES_USER, HERMES_PASS,
                     new HermesAutoLogin.Callback() {
                         @Override
                         public void onDone(boolean signedIn) {
@@ -310,6 +314,9 @@ public class KioskActivity extends Activity {
                             activeUrl = hermesTarget;
                             hermesLoginAttempted = signedIn;
                             status.setText("Loading Hermes");
+                            android.util.Log.i("BoardfarmKiosk", "load Hermes signedIn="
+                                    + signedIn + " url=" + hermesTarget);
+                            webView.stopLoading();
                             webView.loadUrl(hermesTarget);
                             armLoadWatchdog();
                         }
@@ -335,7 +342,15 @@ public class KioskActivity extends Activity {
         MicAccess.attach(webView);
         webView.setWebViewClient(new WebViewClient() {
             @Override
+            public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
+                android.util.Log.i("BoardfarmKiosk", "onPageStarted url=" + url);
+            }
+
+            @Override
             public void onPageFinished(WebView view, String url) {
+                android.util.Log.i("BoardfarmKiosk", "onPageFinished active=" + activeAppId
+                        + " origin=" + activeOrigin() + " url=" + url
+                        + " viewUrl=" + (view != null ? view.getUrl() : "null"));
                 if (mainFrameFailed || url == null || !url.startsWith(activeOrigin())) {
                     return;
                 }
@@ -346,6 +361,15 @@ public class KioskActivity extends Activity {
                 pageReady = true;
                 status.setVisibility(View.GONE);
                 handler.removeCallbacks(loadWatchdog);
+                view.evaluateJavascript(
+                        "(function(){return location.href+' | '+document.title+' | '"
+                                + "+(document.body?document.body.innerText.slice(0,120):'');})();",
+                        new ValueCallback<String>() {
+                            @Override
+                            public void onReceiveValue(String value) {
+                                android.util.Log.i("BoardfarmKiosk", "dom=" + value);
+                            }
+                        });
             }
 
             @Override
@@ -358,8 +382,13 @@ public class KioskActivity extends Activity {
 
             @Override
             public void onReceivedSslError(WebView view, SslErrorHandler handler, SslError error) {
-                // Lab kiosk loads HTTP LAN origins only; never bypass TLS for arbitrary hosts.
-                if (handler != null) {
+                if (handler == null) {
+                    return;
+                }
+                String url = error != null ? error.getUrl() : null;
+                if (url != null && url.startsWith(LocalHttpsProxy.localOrigin())) {
+                    handler.proceed();
+                } else {
                     handler.cancel();
                 }
             }

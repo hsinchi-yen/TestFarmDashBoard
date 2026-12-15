@@ -25,6 +25,7 @@ import java.util.Set;
  */
 final class MicAccess {
     private static final String[] ORIGINS = new String[]{
+            "http://127.0.0.1:9120",
             "http://10.20.30.205:9120",
             "http://10.88.95.1:9120",
     };

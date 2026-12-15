@@ -105,6 +105,8 @@ final class HermesAutoLogin {
                         continue;
                     }
                     cookies.setCookie("http://" + host + ":" + port + "/", pair);
+                    // Also seed the local HTTPS proxy origin used by the WebView.
+                    cookies.setCookie(LocalLoopbackProxy.localOrigin() + "/", pair);
                 }
             }
         }
