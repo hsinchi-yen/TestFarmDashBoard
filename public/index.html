@@ -4,6 +4,10 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>TechNexion SoM - Board , Test Farm</title>
+  <!-- Tag the kiosk before style.css is applied. dashboard.js sets this too, but
+       only on DOMContentLoaded - by then the panel has already painted several
+       blurred, animating frames. -->
+  <script>if(/; wv\)/i.test(navigator.userAgent))document.documentElement.classList.add("kiosk-webview");</script>
   <link rel="stylesheet" href="/css/style.css">
   <!-- Loaded non-blocking: on an isolated lab network Google Fonts is unreachable
        and a plain stylesheet link would stall first paint until it times out. -->

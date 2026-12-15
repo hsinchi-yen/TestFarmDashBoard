@@ -760,7 +760,7 @@ function renderPane(pane, pageNum, { rebuild = false } = {}) {
   const palette = readChartPalette();
   pageCards.forEach(card => {
     const node = pane.cardNodes.get(card.id);
-    if (node) drawTrendChart(node.canvas, TrendHistory.prepareTrendBuilds(card.builds), palette);
+    if (node) drawTrendChart(node.canvas, TrendHistory.prepareTrendBuilds(card.builds), palette, structureChanged);
   });
 }
 
@@ -1612,9 +1612,18 @@ function readChartPalette() {
   return chartPalette;
 }
 
-function drawTrendChart(canvas, builds, palette) {
+function drawTrendChart(canvas, builds, palette, force) {
   if (!canvas) return;
-  const buildNumbers = (builds || []).map(build => `#${build.number}`);
+  const list = builds || [];
+  // Anything that moves a bar also changes this string.
+  const signature = list.map(b => `${b.number}:${b.result}:${b.duration || 0}`).join('|');
+  // Skip charts whose data did not move. The attribute writes below dirty layout,
+  // so a 5x5 page of unchanged charts would otherwise force ~25 synchronous
+  // layout flushes on every poll — the kiosk panel is UI-thread bound, not GPU bound.
+  // Callers pass force=true when geometry or palette changed (resize, theme, relayout).
+  if (!force && canvas.__trendSig === signature) return;
+  canvas.__trendSig = signature;
+  const buildNumbers = list.map(build => `#${build.number}`);
   canvas.dataset.buildNumbers = buildNumbers.join(',');
   canvas.setAttribute('role', 'img');
   canvas.setAttribute(
@@ -1670,7 +1679,7 @@ function redrawAllCharts() {
     const start = (pane.page - 1) * pageSize;
     pane.cards.slice(start, start + pageSize).forEach(card => {
       const node = pane.cardNodes.get(card.id);
-      if (node) drawTrendChart(node.canvas, TrendHistory.prepareTrendBuilds(card.builds), palette);
+      if (node) drawTrendChart(node.canvas, TrendHistory.prepareTrendBuilds(card.builds), palette, true);
     });
   });
 }

@@ -3,3 +3,16 @@ data/
 .env
 npm-debug.log
 .DS_Store
+
+# Local build output / device artefacts (see handover.md)
+android/*/build/
+*.apk
+*.idsig
+
+# Editor + local agent scratch
+.cursor/
+
+# Lab-local configs and one-off probe scripts (may contain hostnames/secrets)
+scripts/
+v2c-config.*.toml
+one-click-agent.sh
