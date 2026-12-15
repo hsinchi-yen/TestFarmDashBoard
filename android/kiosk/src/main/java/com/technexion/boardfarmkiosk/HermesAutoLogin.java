@@ -228,12 +228,12 @@ final class HermesAutoLogin {
                     continue;
                 }
                 for (String raw : entry.getValue()) {
-                    String pair = cookiePair(raw);
-                    if (pair == null) {
+                    String sanitized = sanitizeSetCookie(raw);
+                    if (sanitized == null) {
                         continue;
                     }
-                    cookies.setCookie("http://" + host + ":" + port + "/", pair);
-                    cookies.setCookie(LocalLoopbackProxy.localOrigin() + "/", pair);
+                    cookies.setCookie("http://" + host + ":" + port + "/", sanitized);
+                    cookies.setCookie(LocalLoopbackProxy.localOrigin() + "/", sanitized);
                 }
             }
         }
@@ -241,14 +241,32 @@ final class HermesAutoLogin {
         return code >= 200 && code < 300 && response != null && response.contains("\"ok\"");
     }
 
-    private static String cookiePair(String setCookie) {
+    /**
+     * Keep name=value plus CookieManager-safe attributes (HttpOnly, Path, Max-Age,
+     * Expires, SameSite). Drop Domain (wrong host when seeding loopback) and Secure
+     * (cleartext http:// origins cannot store Secure cookies).
+     */
+    private static String sanitizeSetCookie(String setCookie) {
         if (setCookie == null || setCookie.length() == 0) {
             return null;
         }
-        int semi = setCookie.indexOf(';');
-        String pair = semi >= 0 ? setCookie.substring(0, semi) : setCookie;
-        pair = pair.trim();
-        return pair.length() == 0 ? null : pair;
+        String[] parts = setCookie.split(";");
+        StringBuilder out = new StringBuilder();
+        for (int i = 0; i < parts.length; i++) {
+            String part = parts[i].trim();
+            if (part.length() == 0) {
+                continue;
+            }
+            if (part.regionMatches(true, 0, "Domain=", 0, 7)
+                    || part.equalsIgnoreCase("Secure")) {
+                continue;
+            }
+            if (out.length() > 0) {
+                out.append("; ");
+            }
+            out.append(part);
+        }
+        return out.length() == 0 ? null : out.toString();
     }
 
     private static String readAll(InputStream stream) throws Exception {

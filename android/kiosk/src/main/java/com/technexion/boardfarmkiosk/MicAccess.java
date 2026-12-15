@@ -16,9 +16,6 @@ import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebView;
 
-import java.io.File;
-import java.io.FileOutputStream;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
@@ -71,44 +68,15 @@ final class MicAccess {
     private MicAccess() {
     }
 
+    /**
+     * Intentionally a no-op on the production mic path.
+     * Hermes Dictate uses {@code http://127.0.0.1:9120}, which Chromium already treats as a
+     * potentially trustworthy origin — no device-wide
+     * {@code --unsafely-treat-insecure-origin-as-secure} flag file is required, and writing
+     * world-readable command-line files under {@code /data/local/tmp} is avoided.
+     */
     static void prepareWebViewFlags() {
-        StringBuilder flag = new StringBuilder("_ --unsafely-treat-insecure-origin-as-secure=");
-        for (int i = 0; i < ORIGINS.length; i++) {
-            if (i > 0) {
-                flag.append(',');
-            }
-            flag.append(ORIGINS[i]);
-        }
-        // World-readable: WebView runs under a different UID than the kiosk app.
-        writeFlagFile(new File("/data/local/tmp/webview-command-line"), flag.toString());
-        writeFlagFile(new File("/data/local/chrome-command-line"), flag.toString());
-        chmod644("/data/local/tmp/webview-command-line");
-        chmod644("/data/local/chrome-command-line");
-    }
-
-    private static void writeFlagFile(File file, String content) {
-        try {
-            FileOutputStream out = new FileOutputStream(file);
-            try {
-                out.write(content.getBytes(StandardCharsets.UTF_8));
-            } finally {
-                out.close();
-            }
-        } catch (Exception e) {
-            Log.w(TAG, "flag write failed " + file + ": " + e.getMessage());
-        }
-    }
-
-    private static void chmod644(String path) {
-        try {
-            Process p = Runtime.getRuntime().exec(new String[]{"su", "0", "chmod", "644", path});
-            p.waitFor();
-        } catch (Exception ignored) {
-            try {
-                Runtime.getRuntime().exec(new String[]{"chmod", "644", path}).waitFor();
-            } catch (Exception ignored2) {
-            }
-        }
+        Log.i(TAG, "skip Chromium insecure-origin flag files (loopback is already trustworthy)");
     }
 
     static void requestRuntimePermission(Activity activity) {

@@ -396,13 +396,8 @@ public class HermesActivity extends Activity {
 
             @Override
             public void onReceivedSslError(WebView view, SslErrorHandler handler, SslError error) {
-                if (handler == null) {
-                    return;
-                }
-                String url = error != null ? error.getUrl() : null;
-                if (url != null && url.startsWith(LocalHttpsProxy.localOrigin())) {
-                    handler.proceed();
-                } else {
+                // LocalHttpsProxy is inactive — never bypass TLS validation.
+                if (handler != null) {
                     handler.cancel();
                 }
             }
