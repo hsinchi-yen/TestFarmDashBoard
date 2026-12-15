@@ -243,8 +243,9 @@ final class HermesAutoLogin {
 
     /**
      * Keep name=value plus CookieManager-safe attributes (HttpOnly, Path, Max-Age,
-     * Expires, SameSite). Drop Domain (wrong host when seeding loopback) and Secure
-     * (cleartext http:// origins cannot store Secure cookies).
+     * Expires, SameSite=Lax/Strict). Drop Domain (wrong host when seeding loopback)
+     * and Secure (cleartext http:// targets). Also drop {@code SameSite=None}, which
+     * Chromium rejects without Secure — otherwise the whole cookie is discarded.
      */
     private static String sanitizeSetCookie(String setCookie) {
         if (setCookie == null || setCookie.length() == 0) {
@@ -260,6 +261,13 @@ final class HermesAutoLogin {
             if (part.regionMatches(true, 0, "Domain=", 0, 7)
                     || part.equalsIgnoreCase("Secure")) {
                 continue;
+            }
+            if (part.regionMatches(true, 0, "SameSite=", 0, 9)) {
+                String value = part.substring(9).trim();
+                if (value.equalsIgnoreCase("None")) {
+                    // SameSite=None requires Secure; cleartext seed cannot keep it.
+                    continue;
+                }
             }
             if (out.length() > 0) {
                 out.append("; ");
