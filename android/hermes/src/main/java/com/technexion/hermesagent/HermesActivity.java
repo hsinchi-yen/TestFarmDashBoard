@@ -360,7 +360,7 @@ public class HermesActivity extends Activity {
         CookieManager.getInstance().setAcceptCookie(true);
         CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true);
         WebViewTune.apply(webView);
-        MicAccess.attach(webView);
+        MicAccess.attach(this, webView);
         webView.setWebViewClient(new WebViewClient() {
             @Override
             public void onPageFinished(WebView view, String url) {
@@ -372,6 +372,7 @@ public class HermesActivity extends Activity {
                 pageReady = true;
                 status.setVisibility(View.GONE);
                 handler.removeCallbacks(loadWatchdog);
+                MicAccess.probeAndWarm(view);
             }
 
             @Override

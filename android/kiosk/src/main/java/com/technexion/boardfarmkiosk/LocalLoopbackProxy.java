@@ -6,7 +6,9 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.BindException;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.Charset;
@@ -73,7 +75,18 @@ final class LocalLoopbackProxy {
     }
 
     private static void serve() throws Exception {
-        ServerSocket server = new ServerSocket(PORT, 128, InetAddress.getByName("127.0.0.1"));
+        ServerSocket server;
+        try {
+            server = new ServerSocket(PORT, 128, InetAddress.getByName("127.0.0.1"));
+        } catch (BindException e) {
+            // Companion Hermes APK may start while Boardfarm kiosk already owns :9120.
+            if (loopbackAlreadyServing()) {
+                Log.i(TAG, "port " + PORT + " already in use; reusing existing loopback proxy");
+                ready.countDown();
+                return;
+            }
+            throw e;
+        }
         Log.i(TAG, "listening on " + localOrigin() + " -> " + upstreamHost + ":" + upstreamPort);
         ready.countDown();
         while (true) {
@@ -86,6 +99,18 @@ final class LocalLoopbackProxy {
             }, "bf-loopback-conn");
             worker.setDaemon(true);
             worker.start();
+        }
+    }
+
+    private static boolean loopbackAlreadyServing() {
+        Socket probe = new Socket();
+        try {
+            probe.connect(new InetSocketAddress("127.0.0.1", PORT), 500);
+            return true;
+        } catch (IOException e) {
+            return false;
+        } finally {
+            closeQuietly(probe);
         }
     }
 

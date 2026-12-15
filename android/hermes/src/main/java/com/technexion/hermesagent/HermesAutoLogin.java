@@ -36,11 +36,29 @@ final class HermesAutoLogin {
     private HermesAutoLogin() {
     }
 
-    /** Prefer compile-time value; otherwise read device-local password file (not in git). */
+    /**
+     * Prefer compile-time value; otherwise read device-local password file (not in git).
+     * File must be readable by the app UID — prefer mode {@code 644} under
+     * {@code /data/local/tmp}. Mode {@code 600} owned by root fails direct open; we then
+     * try {@code su 0 cat}.
+     */
     static String resolvePassword(String compiled) {
         if (compiled != null && compiled.length() > 0) {
             return compiled;
         }
+        String direct = readPassFileDirect();
+        if (direct != null && direct.length() > 0) {
+            return direct;
+        }
+        String viaSu = readPassFileViaSu();
+        if (viaSu != null && viaSu.length() > 0) {
+            return viaSu;
+        }
+        Log.w(TAG, "pass file missing/unreadable (need " + PASS_FILE + " mode 644)");
+        return "";
+    }
+
+    private static String readPassFileDirect() {
         try {
             File file = new File(PASS_FILE);
             if (!file.isFile()) {
@@ -58,8 +76,30 @@ final class HermesAutoLogin {
                 in.close();
             }
         } catch (Exception e) {
-            Log.w(TAG, "pass file unreadable");
+            Log.w(TAG, "pass file direct open failed: " + e.getMessage());
             return "";
+        }
+    }
+
+    private static String readPassFileViaSu() {
+        Process p = null;
+        try {
+            p = Runtime.getRuntime().exec(new String[]{"su", "0", "cat", PASS_FILE});
+            InputStream in = p.getInputStream();
+            byte[] buf = new byte[512];
+            int n = in.read(buf);
+            int code = p.waitFor();
+            if (code != 0 || n <= 0) {
+                return "";
+            }
+            return new String(buf, 0, n, StandardCharsets.UTF_8).trim();
+        } catch (Exception e) {
+            Log.w(TAG, "pass file su cat failed: " + e.getMessage());
+            return "";
+        } finally {
+            if (p != null) {
+                p.destroy();
+            }
         }
     }
 

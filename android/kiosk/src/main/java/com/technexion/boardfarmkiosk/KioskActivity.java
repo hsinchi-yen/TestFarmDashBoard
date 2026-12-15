@@ -357,7 +357,7 @@ public class KioskActivity extends Activity {
         cookies.setAcceptCookie(true);
         cookies.setAcceptThirdPartyCookies(webView, true);
         WebViewTune.apply(webView);
-        MicAccess.attach(webView);
+        MicAccess.attach(this, webView);
         webView.setWebViewClient(new WebViewClient() {
             @Override
             public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
@@ -485,6 +485,8 @@ public class KioskActivity extends Activity {
                         }
                         hermesBlankRetries = 0;
                         markPageReady();
+                        // Exercise secure-context + PermissionRequest path for Dictate/mic.
+                        MicAccess.probeAndWarm(view);
                     }
                 });
     }
