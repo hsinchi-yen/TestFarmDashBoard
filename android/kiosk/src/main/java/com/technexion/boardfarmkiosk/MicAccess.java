@@ -39,8 +39,144 @@ final class MicAccess {
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
 
     /**
-     * Logs secure-context / mediaDevices state, then optionally warms getUserMedia so
-     * {@link #onPermissionRequest} is exercised without a manual tap (kiosk verify).
+     * Bridges {@code navigator.mediaDevices.getUserMedia} and {@code enumerateDevices}
+     * to native {@link UsbMicBridge} ({@code window.__bfUsbMic}) whenever a USB microphone
+     * is attached.
+     *
+     * <p>Supports both single-stream Dictate and dual-stream Voice Chat (main stream +
+     * barge-in probe stream) via a ref-counted shared Web Audio fan-out node and a 300ms
+     * teardown grace window so back-to-back permission probes reuse the open USB capture.
+     */
+    static final String PATCH_GUM_JS =
+            "(function(){"
+                    + "try{"
+                    + "var md=navigator.mediaDevices;"
+                    + "if(!md||!md.getUserMedia||md.__bfMicPatched){return 'skip';}"
+                    + "md.__bfMicPatched=true;"
+                    + "var orig=md.getUserMedia.bind(md);"
+                    + "if(md.enumerateDevices&&!md.__bfEnumPatched){"
+                    + "md.__bfEnumPatched=true;"
+                    + "var origEnum=md.enumerateDevices.bind(md);"
+                    + "md.enumerateDevices=function(){"
+                    + "return origEnum().then(function(list){"
+                    + "var br=window.__bfUsbMic;"
+                    + "if(br&&br.hasUsbMic()){"
+                    + "var lbl=br.getUsbMicLabel()||'USB Microphone';"
+                    + "var item={deviceId:'usb-mic',kind:'audioinput',label:lbl,groupId:'usb-mic',"
+                    + "toJSON:function(){return {deviceId:'usb-mic',kind:'audioinput',label:lbl,groupId:'usb-mic'};}};"
+                    + "var out=[item];"
+                    + "for(var i=0;i<list.length;i++){if(list[i].kind!=='audioinput'){out.push(list[i]);}}"
+                    + "return out;"
+                    + "}"
+                    + "return list;"
+                    + "});"
+                    + "};"
+                    + "}"
+                    + "var nextSid=1;"
+                    + "var shared=null;"
+                    + "window.__bfUsbMicPush=function(sid,b64){"
+                    + "var st=shared;if(!st||st.sid!==sid){return;}"
+                    + "var bin=atob(b64);var n=bin.length>>1;"
+                    + "var buf=st.buf,cap=st.cap,w=st.w,r=st.r;"
+                    + "for(var i=0;i<n;i++){"
+                    + "var lo=bin.charCodeAt(i*2),hi=bin.charCodeAt(i*2+1);"
+                    + "var v=(hi<<8)|lo;if(v>=32768)v-=65536;"
+                    + "buf[w]=v/32768.0;"
+                    + "w=(w+1)%cap;"
+                    + "if(w===r){r=(r+1)%cap;}"
+                    + "}"
+                    + "st.w=w;st.r=r;"
+                    + "};"
+                    + "function ensureShared(br){"
+                    + "if(shared){"
+                    + "if(shared.graceTimer){clearTimeout(shared.graceTimer);shared.graceTimer=null;}"
+                    + "if(shared.refs===0){shared.r=shared.w;}"
+                    + "if(shared.ctx&&shared.ctx.state==='suspended'&&shared.ctx.resume){try{shared.ctx.resume();}catch(e){}}"
+                    + "return shared;"
+                    + "}"
+                    + "var sid=nextSid++;"
+                    + "var sr=br.startCapture(sid);"
+                    + "if(!(sr>0)){return null;}"
+                    + "var AC=window.AudioContext||window.webkitAudioContext;"
+                    + "var ctx;try{ctx=new AC({sampleRate:sr});}catch(e){ctx=new AC();}"
+                    + "if(ctx.state==='suspended'&&ctx.resume){try{ctx.resume();}catch(e){}}"
+                    + "var cap=sr*2;"
+                    + "var st={sid:sid,sr:sr,ctx:ctx,buf:new Float32Array(cap),cap:cap,r:0,w:0,refs:0,graceTimer:null,proc:null,fanout:null};"
+                    + "var proc=ctx.createScriptProcessor(2048,1,1);"
+                    + "proc.onaudioprocess=function(ev){"
+                    + "var out=ev.outputBuffer.getChannelData(0);"
+                    + "var buf=st.buf,cap=st.cap,r=st.r,w=st.w;"
+                    + "for(var i=0;i<out.length;i++){"
+                    + "if(r!==w){out[i]=buf[r];r=(r+1)%cap;}else{out[i]=0;}"
+                    + "}"
+                    + "st.r=r;"
+                    + "};"
+                    + "var fanout=ctx.createGain();fanout.gain.value=1.0;"
+                    + "proc.connect(fanout);"
+                    + "st.proc=proc;st.fanout=fanout;"
+                    + "shared=st;"
+                    + "return st;"
+                    + "}"
+                    + "function releaseOne(st,br){"
+                    + "st.refs=Math.max(0,st.refs-1);"
+                    + "if(st.refs>0){return;}"
+                    + "if(st.graceTimer){clearTimeout(st.graceTimer);}"
+                    + "st.graceTimer=setTimeout(function(){"
+                    + "if(st.refs>0){return;}"
+                    + "if(shared===st){shared=null;}"
+                    + "try{br.stopCapture(st.sid);}catch(e){}"
+                    + "try{st.proc.disconnect();}catch(e){}"
+                    + "try{st.fanout.disconnect();}catch(e){}"
+                    + "try{st.ctx.close();}catch(e){}"
+                    + "},300);"
+                    + "}"
+                    + "md.getUserMedia=function(constraints){"
+                    + "try{"
+                    + "var wantAudio=constraints&&(constraints.audio===true||typeof constraints.audio==='object');"
+                    + "var wantVideo=constraints&&!!constraints.video;"
+                    + "var br=window.__bfUsbMic;"
+                    + "if(wantAudio&&!wantVideo&&br&&br.hasUsbMic()){"
+                    + "var st=ensureShared(br);"
+                    + "if(st){"
+                    + "st.refs++;"
+                    + "var dest=st.ctx.createMediaStreamDestination();"
+                    + "st.fanout.connect(dest);"
+                    + "var stream=dest.stream;"
+                    + "var reqA=(typeof constraints.audio==='object'&&constraints.audio)?constraints.audio:{};"
+                    + "var ecVal=(typeof reqA.echoCancellation==='boolean')?reqA.echoCancellation:true;"
+                    + "var nsVal=(typeof reqA.noiseSuppression==='boolean')?reqA.noiseSuppression:true;"
+                    + "var agcVal=(typeof reqA.autoGainControl==='boolean')?reqA.autoGainControl:true;"
+                    + "var stopped=false;"
+                    + "var cleanup=function(){"
+                    + "if(stopped){return;}stopped=true;"
+                    + "try{st.fanout.disconnect(dest);}catch(e){}"
+                    + "releaseOne(st,br);"
+                    + "};"
+                    + "stream.getAudioTracks().forEach(function(tr){"
+                    + "var origStop=tr.stop.bind(tr);"
+                    + "var origSettings=tr.getSettings?tr.getSettings.bind(tr):function(){return {};};"
+                    + "tr.getSettings=function(){"
+                    + "var base={};try{base=Object.assign({},origSettings());}catch(e){}"
+                    + "base.deviceId='usb-mic';base.groupId='usb-mic';base.channelCount=1;base.sampleRate=st.sr;"
+                    + "base.echoCancellation=ecVal;base.noiseSuppression=nsVal;base.autoGainControl=agcVal;"
+                    + "return base;"
+                    + "};"
+                    + "tr.stop=function(){cleanup();try{origStop();}catch(e){}};"
+                    + "});"
+                    + "console.log('BoardfarmUsbMic stream ready sid='+st.sid+' refs='+st.refs+' ec='+ecVal);"
+                    + "return Promise.resolve(stream);"
+                    + "}"
+                    + "}"
+                    + "}catch(e){console.log('BoardfarmUsbMic fallback '+e);}"
+                    + "return orig(constraints);"
+                    + "};"
+                    + "return 'patched';"
+                    + "}catch(e){return 'patch-err:'+e;}"
+                    + "})();";
+
+    /**
+     * Logs secure-context / mediaDevices state, then briefly warms getUserMedia so
+     * the USB mic bridge (or WebView permission path) is verified on Hermes load.
      */
     static final String PROBE_AND_WARM_JS =
             "(function(){"
@@ -50,14 +186,17 @@ final class MicAccess {
                     + "secure:!!window.isSecureContext,"
                     + "md:!!(navigator.mediaDevices&&navigator.mediaDevices.getUserMedia),"
                     + "mr:(typeof MediaRecorder),"
-                    + "perm:(navigator.permissions?'yes':'no')"
+                    + "usbBridge:!!(window.__bfUsbMic&&window.__bfUsbMic.hasUsbMic()),"
+                    + "patched:!!(navigator.mediaDevices&&navigator.mediaDevices.__bfMicPatched)"
                     + "};"
                     + "console.log('BoardfarmMicProbe '+JSON.stringify(info));"
                     + "if(!info.md){return 'no-mediadevices '+JSON.stringify(info);}"
                     + "navigator.mediaDevices.getUserMedia({audio:true,video:false})"
                     + ".then(function(s){"
+                    + "setTimeout(function(){"
                     + "try{s.getTracks().forEach(function(t){t.stop();});}catch(e){}"
                     + "console.log('BoardfarmMicProbe gUM ok');"
+                    + "},450);"
                     + "})"
                     + ".catch(function(e){"
                     + "console.log('BoardfarmMicProbe gUM err '+(e&&e.name)+' '+(e&&e.message));"
@@ -194,16 +333,33 @@ final class MicAccess {
         }
     }
 
-    static void attach(Activity activity, WebView webView) {
+    static UsbMicBridge attach(Activity activity, WebView webView) {
         webView.setWebChromeClient(chromeClient(activity));
         webView.getSettings().setMediaPlaybackRequiresUserGesture(false);
+        UsbMicBridge bridge = new UsbMicBridge(activity, webView);
+        webView.addJavascriptInterface(bridge, "__bfUsbMic");
+        return bridge;
     }
 
-    /** After Hermes SPA is interactive: log secure-context state and warm getUserMedia. */
+    /** Patch getUserMedia in the current document to disable AEC/NS/AGC (USB mic routing). */
+    static void patchGetUserMedia(WebView webView) {
+        if (webView == null) {
+            return;
+        }
+        webView.evaluateJavascript(PATCH_GUM_JS, new ValueCallback<String>() {
+            @Override
+            public void onReceiveValue(String value) {
+                Log.i(TAG, "patchGetUserMedia=" + value);
+            }
+        });
+    }
+
+    /** After Hermes SPA is interactive: patch getUserMedia, log secure-context state, and warm. */
     static void probeAndWarm(WebView webView) {
         if (webView == null) {
             return;
         }
+        patchGetUserMedia(webView);
         webView.evaluateJavascript(PROBE_AND_WARM_JS, new ValueCallback<String>() {
             @Override
             public void onReceiveValue(String value) {
