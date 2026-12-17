@@ -24,7 +24,8 @@ public final class WifiBootHelper {
     static final String HOST = "10.20.30.205";
     static final int PORT = 4000;
     private static final String TAG = "WifiBootHelper";
-    private static final long TICK_MS = 3000L;
+    private static final long FAST_TICK_MS = 250L;
+    private static final long TICK_MS = 2000L;
 
     interface ReadyListener {
         void onDashboardReachable();
@@ -66,6 +67,7 @@ public final class WifiBootHelper {
     private static void run(Context context) {
         applyPersistentSettings(context);
         ensureWifiEnabled(context);
+        int pollCount = 0;
         while (!Thread.currentThread().isInterrupted()) {
             if (wifiHasAddress(context) && canReachDashboard()) {
                 Log.i(TAG, "Dashboard host is reachable");
@@ -76,10 +78,11 @@ public final class WifiBootHelper {
                 }
                 return;
             }
-            if (!wifiHasAddress(context)) {
+            if (!wifiHasAddress(context) && pollCount >= 4) {
                 nudgeWifi(context);
             }
-            sleep(TICK_MS);
+            pollCount++;
+            sleep(pollCount <= 8 ? FAST_TICK_MS : TICK_MS);
         }
     }
 
@@ -95,16 +98,8 @@ public final class WifiBootHelper {
 
     static boolean canReachDashboard() {
         Socket socket = new Socket();
-        Thread watchdog = new Thread(() -> {
-            try {
-                Thread.sleep(2500);
-                socket.close();
-            } catch (Exception ignored) {
-            }
-        });
-        watchdog.start();
         try {
-            socket.connect(new InetSocketAddress(HOST, PORT), 2000);
+            socket.connect(new InetSocketAddress(HOST, PORT), 1000);
             return socket.isConnected();
         } catch (Exception ignored) {
             return false;
@@ -116,16 +111,28 @@ public final class WifiBootHelper {
         }
     }
 
+    private static void putGlobalSafe(DevicePolicyManager dpm, ComponentName admin, String key, String value) {
+        try {
+            dpm.setGlobalSetting(admin, key, value);
+        } catch (Exception ignored) {
+            // Android 16 restricts keys such as captive_portal_mode from DeviceOwner;
+            // isolate each setting so subsequent settings and permission grants still apply.
+        }
+    }
+
     private static void applyPersistentSettings(Context context) {
         DevicePolicyManager dpm = (DevicePolicyManager) context.getSystemService(Context.DEVICE_POLICY_SERVICE);
         if (dpm == null || !dpm.isDeviceOwnerApp(context.getPackageName())) {
             return;
         }
         ComponentName admin = new ComponentName(context, DeviceAdmin.class);
+        putGlobalSafe(dpm, admin, "wifi_scan_always_enabled", "0");
+        putGlobalSafe(dpm, admin, "ble_scan_always_enabled", "0");
+        putGlobalSafe(dpm, admin, "wifi_on", "1");
+        putGlobalSafe(dpm, admin, "window_animation_scale", "0");
+        putGlobalSafe(dpm, admin, "transition_animation_scale", "0");
+        putGlobalSafe(dpm, admin, "animator_duration_scale", "0");
         try {
-            dpm.setGlobalSetting(admin, "captive_portal_mode", "0");
-            dpm.setGlobalSetting(admin, "wifi_scan_always_enabled", "1");
-            dpm.setGlobalSetting(admin, "wifi_on", "1");
             dpm.setPermissionGrantState(
                     admin,
                     context.getPackageName(),
@@ -137,7 +144,7 @@ public final class WifiBootHelper {
                     Manifest.permission.ACCESS_COARSE_LOCATION,
                     DevicePolicyManager.PERMISSION_GRANT_STATE_GRANTED);
         } catch (Exception e) {
-            Log.w(TAG, "setGlobalSetting failed", e);
+            Log.w(TAG, "setPermissionGrantState failed", e);
         }
     }
 
@@ -150,11 +157,11 @@ public final class WifiBootHelper {
         try {
             if (!wifi.isWifiEnabled()) {
                 wifi.setWifiEnabled(true);
+                sleep(800);
             }
         } catch (Exception e) {
             Log.w(TAG, "setWifiEnabled failed", e);
         }
-        sleep(1500);
     }
 
     private static int nudgeCount;

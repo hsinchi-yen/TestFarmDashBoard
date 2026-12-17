@@ -26,7 +26,8 @@ public final class HostReachHelper {
     static final int PORT = 9120;
 
     private static final String TAG = "HermesReach";
-    private static final long TICK_MS = 3000L;
+    private static final long FAST_TICK_MS = 250L;
+    private static final long TICK_MS = 2000L;
 
     interface ReadyListener {
         void onHostReachable(String host);
@@ -82,6 +83,7 @@ public final class HostReachHelper {
     private static void run(Context context) {
         applyPersistentSettings(context);
         ensureWifiEnabled(context);
+        int pollCount = 0;
         while (!Thread.currentThread().isInterrupted()) {
             if (wifiHasAddress(context)) {
                 if (canReach(LAN_HOST)) {
@@ -92,10 +94,11 @@ public final class HostReachHelper {
                     notifyReady(FORMAL_HOST);
                     return;
                 }
-            } else {
+            } else if (pollCount >= 4) {
                 nudgeWifi(context);
             }
-            sleep(TICK_MS);
+            pollCount++;
+            sleep(pollCount <= 8 ? FAST_TICK_MS : TICK_MS);
         }
     }
 
@@ -169,16 +172,23 @@ public final class HostReachHelper {
         }
     }
 
+    private static void putGlobalSafe(DevicePolicyManager dpm, ComponentName admin, String key, String value) {
+        try {
+            dpm.setGlobalSetting(admin, key, value);
+        } catch (RuntimeException ignored) {
+        }
+    }
+
     private static void applyPersistentSettings(Context context) {
         DevicePolicyManager dpm = (DevicePolicyManager) context.getSystemService(Context.DEVICE_POLICY_SERVICE);
         if (dpm == null || !dpm.isDeviceOwnerApp(context.getPackageName())) {
             return;
         }
         ComponentName admin = new ComponentName(context, DeviceAdmin.class);
+        putGlobalSafe(dpm, admin, "wifi_scan_always_enabled", "0");
+        putGlobalSafe(dpm, admin, "ble_scan_always_enabled", "0");
+        putGlobalSafe(dpm, admin, "wifi_on", "1");
         try {
-            dpm.setGlobalSetting(admin, "captive_portal_mode", "0");
-            dpm.setGlobalSetting(admin, "wifi_scan_always_enabled", "1");
-            dpm.setGlobalSetting(admin, "wifi_on", "1");
             dpm.setPermissionGrantState(admin, context.getPackageName(),
                     Manifest.permission.ACCESS_FINE_LOCATION,
                     DevicePolicyManager.PERMISSION_GRANT_STATE_GRANTED);

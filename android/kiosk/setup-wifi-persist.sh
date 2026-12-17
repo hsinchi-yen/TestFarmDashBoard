@@ -3,7 +3,8 @@
 set -eu
 
 settings put global captive_portal_mode 0
-settings put global wifi_scan_always_enabled 1
+settings put global wifi_scan_always_enabled 0
+settings put global ble_scan_always_enabled 0
 settings put global wifi_on 1
 
 cmd wifi force-overlay-config-value integer config_wifiFrameworkScoreEntryRssiThreshold24GHz enabled -90

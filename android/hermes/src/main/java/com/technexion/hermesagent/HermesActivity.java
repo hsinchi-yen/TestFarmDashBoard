@@ -14,6 +14,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.MessageQueue;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -120,6 +121,15 @@ public class HermesActivity extends Activity {
         applyKioskChrome();
 
         CookieManager.getInstance().setAcceptCookie(true);
+        Looper.myQueue().addIdleHandler(new MessageQueue.IdleHandler() {
+            @Override
+            public boolean queueIdle() {
+                if (!isFinishing()) {
+                    ensureWebView();
+                }
+                return false;
+            }
+        });
 
         HostReachHelper.setListener(new HostReachHelper.ReadyListener() {
             @Override

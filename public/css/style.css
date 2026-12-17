@@ -976,7 +976,13 @@ html.kiosk-webview .card--offline {
   box-shadow: inset 0 0 0 2px var(--color-failure);
 }
 html.kiosk-webview .card--latest {
-  box-shadow: var(--shadow-lg), 0 0 0 3px var(--card-accent);
+  box-shadow: 0 0 0 3px var(--card-accent);
+}
+html.kiosk-webview .card:hover {
+  transform: none;
+}
+html.kiosk-webview .card__body {
+  contain: paint;
 }
 html.kiosk-webview * {
   scroll-behavior: auto !important;
