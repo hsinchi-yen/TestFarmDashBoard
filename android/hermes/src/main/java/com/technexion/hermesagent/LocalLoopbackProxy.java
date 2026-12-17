@@ -13,6 +13,9 @@ import java.net.Socket;
 import java.nio.charset.Charset;
 import java.util.Locale;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -20,9 +23,12 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * Plain HTTP loopback front for Hermes. Hermes enables mic for {@code 127.0.0.1}
  * tunnel origins; Chromium is also flagged to treat that origin as secure.
  *
- * <p>Each plain-HTTP exchange forces {@code Connection: close} and forwards a
- * framed response (Content-Length / chunked) so keep-alive upstream sockets
- * cannot stall the WebView. WebSocket upgrades stay bidirectional.
+ * <p>Plain-HTTP exchanges keep the upstream socket alive and park it for reuse,
+ * but only when the response was framed exactly (Content-Length, or a status that
+ * carries no body). Chunked and EOF-delimited responses close instead, because the
+ * chunk scanner is best-effort and a stream left mid-body would desync the next
+ * request. The response is always forwarded frame-aware so a keep-alive upstream
+ * cannot stall the WebView. WebSocket upgrades stay bidirectional and unpooled.
  *
  * <p>Fail closed on {@link BindException}: never treat an unknown process bound to
  * {@code 127.0.0.1:9120} as this proxy (that would hand Hermes cookies / mic to a
@@ -39,6 +45,76 @@ final class LocalLoopbackProxy {
     private static volatile boolean listening = false;
     private static volatile String upstreamHost = "10.20.30.205";
     private static volatile int upstreamPort = 9120;
+    private static final ExecutorService WORKERS = Executors.newCachedThreadPool(new ThreadFactory() {
+        @Override
+        public Thread newThread(Runnable r) {
+            Thread t = new Thread(r, "bf-loopback-pool");
+            t.setDaemon(true);
+            return t;
+        }
+    });
+
+    /**
+     * Idle upstream sockets, newest first. Every request used to open its own TCP
+     * connection to Hermes: measured from the page, a /api/health round trip cost a
+     * median 18 ms through here against 3 ms direct, and the Hermes SPA issues a lot
+     * of small API calls. Reuse removes one handshake per call.
+     *
+     * <p>Only sockets whose response was framed exactly are returned here. Anything
+     * else is closed, because a stream left mid-body would desync the next request on
+     * it — a far worse failure than the handshake it saves.
+     */
+    private static final java.util.ArrayDeque<Idle> IDLE = new java.util.ArrayDeque<Idle>();
+    private static final int MAX_IDLE = 4;
+    /**
+     * Must stay well under the upstream's own keep-alive timeout. Hermes runs on
+     * uvicorn, whose default is 5s, so parking for 5s raced it and the reused socket
+     * was already closed about as often as not.
+     */
+    private static final long IDLE_TTL_MS = 2000;
+
+    private static final class Idle {
+        final Socket socket;
+        final long parkedAt;
+        final String host;
+        final int port;
+
+        Idle(Socket socket, String host, int port) {
+            this.socket = socket;
+            this.parkedAt = System.currentTimeMillis();
+            this.host = host;
+            this.port = port;
+        }
+    }
+
+    /** @return a live pooled socket for the current upstream, or null to dial a new one. */
+    private static Socket takeIdle() {
+        long now = System.currentTimeMillis();
+        synchronized (IDLE) {
+            while (!IDLE.isEmpty()) {
+                Idle idle = IDLE.pollFirst();
+                boolean fresh = now - idle.parkedAt < IDLE_TTL_MS;
+                boolean sameTarget = idle.host.equals(upstreamHost) && idle.port == upstreamPort;
+                boolean usable = !idle.socket.isClosed() && idle.socket.isConnected()
+                        && !idle.socket.isInputShutdown() && !idle.socket.isOutputShutdown();
+                if (fresh && sameTarget && usable) {
+                    return idle.socket;
+                }
+                closeQuietly(idle.socket);
+            }
+        }
+        return null;
+    }
+
+    private static void giveIdle(Socket socket) {
+        synchronized (IDLE) {
+            if (IDLE.size() >= MAX_IDLE) {
+                closeQuietly(socket);
+                return;
+            }
+            IDLE.addFirst(new Idle(socket, upstreamHost, upstreamPort));
+        }
+    }
 
     private LocalLoopbackProxy() {
     }
@@ -113,14 +189,12 @@ final class LocalLoopbackProxy {
         ready.countDown();
         while (true) {
             final Socket client = server.accept();
-            Thread worker = new Thread(new Runnable() {
+            WORKERS.execute(new Runnable() {
                 @Override
                 public void run() {
                     handle(client);
                 }
-            }, "bf-loopback-conn");
-            worker.setDaemon(true);
-            worker.start();
+            });
         }
     }
 
@@ -139,12 +213,35 @@ final class LocalLoopbackProxy {
             boolean isWebSocket = containsIgnoreCase(head, "\r\nUpgrade: websocket");
             byte[] rewritten = rewriteRequest(headAndBody);
 
-            upstream = new Socket(upstreamHost, upstreamPort);
+            // A pooled socket can be closed by the far end between parking and reuse,
+            // and that only shows up on write. Fall back to a fresh dial once.
+            boolean pooled = false;
+            if (!isWebSocket) {
+                upstream = takeIdle();
+                pooled = upstream != null;
+            }
+            if (upstream == null) {
+                upstream = new Socket(upstreamHost, upstreamPort);
+            }
             upstream.setTcpNoDelay(true);
             upstream.setSoTimeout(60000);
-            OutputStream uout = upstream.getOutputStream();
-            uout.write(rewritten);
-            uout.flush();
+            try {
+                OutputStream uout = upstream.getOutputStream();
+                uout.write(rewritten);
+                uout.flush();
+            } catch (IOException e) {
+                if (!pooled) {
+                    throw e;
+                }
+                closeQuietly(upstream);
+                pooled = false;
+                upstream = new Socket(upstreamHost, upstreamPort);
+                upstream.setTcpNoDelay(true);
+                upstream.setSoTimeout(60000);
+                OutputStream uout = upstream.getOutputStream();
+                uout.write(rewritten);
+                uout.flush();
+            }
 
             if (isWebSocket) {
                 Log.i(TAG, "ws " + requestLine);
@@ -161,8 +258,35 @@ final class LocalLoopbackProxy {
                 pipe(client, upstream);
                 upToClient.join(120000);
             } else {
-                int status = forwardHttpResponse(upstream.getInputStream(), client.getOutputStream());
-                Log.i(TAG, "http " + requestLine + " -> " + status);
+                // [0] socket may be pooled, [1] nothing was written to the client yet
+                boolean[] reusable = new boolean[]{false, false};
+                int status = forwardHttpResponse(upstream.getInputStream(),
+                        client.getOutputStream(), reusable);
+                // A pooled socket the far end had already closed still accepts the
+                // write, so staleness only surfaces here as EOF before any response
+                // byte (status -1). Nothing has been sent to the client yet, so the
+                // request is safe to replay once on a fresh connection.
+                if (status < 0 && pooled && reusable[1]) {
+                    closeQuietly(upstream);
+                    upstream = new Socket(upstreamHost, upstreamPort);
+                    upstream.setTcpNoDelay(true);
+                    upstream.setSoTimeout(60000);
+                    OutputStream retryOut = upstream.getOutputStream();
+                    retryOut.write(rewritten);
+                    retryOut.flush();
+                    reusable[0] = false;
+                    reusable[1] = false;
+                    pooled = false;
+                    status = forwardHttpResponse(upstream.getInputStream(),
+                            client.getOutputStream(), reusable);
+                }
+                if (status >= 400 || status < 200) {
+                    Log.i(TAG, "http " + requestLine + " -> " + status);
+                }
+                if (reusable[0]) {
+                    giveIdle(upstream);
+                    upstream = null;   // parked, not ours to close
+                }
             }
         } catch (Exception e) {
             Log.w(TAG, "conn error: " + e.getMessage());
@@ -177,22 +301,28 @@ final class LocalLoopbackProxy {
      * Location/Set-Cookie values back onto the loopback origin. Stops after the
      * framed body so a keep-alive upstream cannot hang the client socket.
      */
-    private static int forwardHttpResponse(InputStream in, OutputStream out) throws IOException {
+    private static int forwardHttpResponse(InputStream in, OutputStream out, boolean[] reusable)
+            throws IOException {
         ByteArrayOutputStream headerBuf = new ByteArrayOutputStream();
-        byte[] tmp = new byte[4096];
+        byte[] tmp = new byte[16384];
         int headerEnd = -1;
+        int prevLen = 0;
         while (headerEnd < 0) {
             int n = in.read(tmp);
             if (n < 0) {
                 if (headerBuf.size() > 0) {
                     out.write(headerBuf.toByteArray());
                     out.flush();
+                } else if (reusable.length > 1) {
+                    // Nothing reached the client, so the caller may replay the request.
+                    reusable[1] = true;
                 }
                 return -1;
             }
             headerBuf.write(tmp, 0, n);
             byte[] all = headerBuf.toByteArray();
-            headerEnd = indexOf(all, new byte[]{'\r', '\n', '\r', '\n'});
+            headerEnd = indexOfFrom(all, new byte[]{'\r', '\n', '\r', '\n'}, Math.max(0, prevLen - 3));
+            prevLen = all.length;
             if (headerBuf.size() > 1024 * 1024) {
                 throw new IOException("response headers too large");
             }
@@ -203,6 +333,11 @@ final class LocalLoopbackProxy {
         boolean chunked = containsIgnoreCase(rawHeaders, "\r\nTransfer-Encoding: chunked");
         int contentLength = parseContentLength(rawHeaders);
         boolean noBody = status == 204 || status == 304 || (status >= 100 && status < 200);
+        // Upstream gets the final say: honour Connection: close even though we asked
+        // for keep-alive, and treat HTTP/1.0 without explicit keep-alive as closing.
+        boolean keepAlive = !containsIgnoreCase(rawHeaders, "\r\nConnection: close")
+                && (!rawHeaders.startsWith("HTTP/1.0")
+                    || containsIgnoreCase(rawHeaders, "\r\nConnection: keep-alive"));
         byte[] newHead = rewriteResponseHeaders(rawHeaders).getBytes(ASCII);
         out.write(newHead);
         out.flush();
@@ -210,6 +345,7 @@ final class LocalLoopbackProxy {
         int bodyStart = headerEnd + 4;
         int already = raw.length - bodyStart;
         if (noBody) {
+            reusable[0] = keepAlive;
             return status;
         }
         if (chunked) {
@@ -220,6 +356,8 @@ final class LocalLoopbackProxy {
             // After any buffered prefix, copy until the terminal chunk (best-effort via EOF
             // after Connection: close request) — still frame-aware for logging.
             copyChunkedRemainder(in, out, already > 0 ? slice(raw, bodyStart) : new byte[0]);
+            // Deliberately not reusable: copyChunkedRemainder is best-effort about the
+            // terminal chunk, so the socket may still hold trailer bytes.
             return status;
         }
         if (contentLength >= 0) {
@@ -231,6 +369,9 @@ final class LocalLoopbackProxy {
             }
             int remaining = contentLength - Math.max(0, already);
             copyFixed(in, out, remaining);
+            // Exactly framed unless the upstream sent more than it declared, which
+            // would leave the next response's first bytes sitting in this socket.
+            reusable[0] = keepAlive && raw.length - bodyStart <= contentLength;
             return status;
         }
         // HTTP/1.0 style: no length — drain until EOF.
@@ -405,7 +546,10 @@ final class LocalLoopbackProxy {
             out.append("Host: ").append(upstreamHost).append(':').append(upstreamPort).append("\r\n");
         }
         if (!isWebSocket) {
-            out.append("Connection: close\r\n");
+            // Keep-alive upstream so the pool can reuse this socket. Safe only because
+            // forwardHttpResponse stops exactly on the framed body, and reuse is refused
+            // for any response it cannot frame exactly (see reusableUpstream).
+            out.append("Connection: keep-alive\r\n");
         }
         out.append("\r\n");
         byte[] newHead = out.toString().getBytes(ASCII);
@@ -418,10 +562,11 @@ final class LocalLoopbackProxy {
 
     private static byte[] readHttpMessage(InputStream in) throws IOException {
         ByteArrayOutputStream buf = new ByteArrayOutputStream();
-        byte[] tmp = new byte[4096];
+        byte[] tmp = new byte[8192];
         int headerEnd = -1;
         int contentLength = -1;
         boolean chunked = false;
+        int prevLen = 0;
         while (headerEnd < 0) {
             int n = in.read(tmp);
             if (n < 0) {
@@ -429,7 +574,8 @@ final class LocalLoopbackProxy {
             }
             buf.write(tmp, 0, n);
             byte[] all = buf.toByteArray();
-            headerEnd = indexOf(all, new byte[]{'\r', '\n', '\r', '\n'});
+            headerEnd = indexOfFrom(all, new byte[]{'\r', '\n', '\r', '\n'}, Math.max(0, prevLen - 3));
+            prevLen = all.length;
             if (headerEnd >= 0) {
                 String head = new String(all, 0, headerEnd, ASCII);
                 contentLength = parseContentLength(head);

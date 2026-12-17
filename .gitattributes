@@ -1,0 +1,4 @@
+# Shell scripts are pushed to the Android device and run by /system/bin/sh,
+# which chokes on CRLF ("\r: not found"). core.autocrlf=true on the Windows
+# dev box would rewrite them on checkout, so pin them to LF.
+*.sh text eol=lf

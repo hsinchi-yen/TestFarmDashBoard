@@ -14,6 +14,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.MessageQueue;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -41,8 +42,6 @@ import java.io.ByteArrayInputStream;
 public class KioskActivity extends Activity {
     private static final String DASHBOARD_URL =
             "http://" + WifiBootHelper.HOST + ":" + WifiBootHelper.PORT + "/";
-    private static final String CONFIG_URL =
-            "http://" + WifiBootHelper.HOST + ":" + WifiBootHelper.PORT + "/config.html";
     /**
      * Hermes via 127.0.0.1 loopback (Hermes mic path) behind {@link LocalLoopbackProxy}.
      */
@@ -104,9 +103,10 @@ public class KioskActivity extends Activity {
     }
 
     private static final AppEntry[] APPS = new AppEntry[]{
-            new AppEntry("dashboard", "Dashboard", DASHBOARD_URL, false),
-            new AppEntry("config", "Config", CONFIG_URL, false),
-            new AppEntry("hermes", "Hermes", HERMES_URL, true),
+            new AppEntry("dashboard", "BoardFarm View", DASHBOARD_URL, false),
+            // No "Config" entry: the BoardFarm dashboard has its own settings gear,
+            // and in-WebView navigation to /config.html is not intercepted.
+            new AppEntry("hermes", "AI TEST Agent", HERMES_URL, true),
     };
 
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -116,6 +116,7 @@ public class KioskActivity extends Activity {
     private Button kioskBtn;
     private TextView status;
     private WebView webView;
+    private UsbMicBridge usbMicBridge;
     private String activeAppId = "dashboard";
     private String activeUrl = DASHBOARD_URL;
     private boolean pageReady;
@@ -172,6 +173,19 @@ public class KioskActivity extends Activity {
         buildChrome();
         setContentView(root);
         applyKioskChrome();
+
+        // Pre-warm System WebView & Hermes loopback listener right after first status frame draws,
+        // overlapping Chromium/GPU init (~800ms) with Wi-Fi reachability probing.
+        Looper.myQueue().addIdleHandler(new MessageQueue.IdleHandler() {
+            @Override
+            public boolean queueIdle() {
+                if (!isFinishing()) {
+                    ensureWebView();
+                    LocalLoopbackProxy.start(HERMES_LAN_HOST, HERMES_LAN_PORT);
+                }
+                return false;
+            }
+        });
 
         WifiBootHelper.setListener(this::showActiveApp);
         WifiBootHelper.startAsync(this);
@@ -271,6 +285,9 @@ public class KioskActivity extends Activity {
         if (app.id.equals(activeAppId) && pageReady && !mainFrameFailed) {
             return;
         }
+        if (usbMicBridge != null) {
+            usbMicBridge.stopAll();
+        }
         activeAppId = app.id;
         activeUrl = app.url;
         pageReady = false;
@@ -342,7 +359,7 @@ public class KioskActivity extends Activity {
         webViewStarted = true;
         if ("hermes".equals(activeAppId)) {
             status.setVisibility(View.VISIBLE);
-            status.setText("Signing in to Hermes");
+            status.setText("Signing in to AI TEST Agent");
             LocalLoopbackProxy.start(HERMES_LAN_HOST, HERMES_LAN_PORT);
             final String hermesTarget = HERMES_URL;
             final String hermesPass = HermesAutoLogin.resolvePassword(this, HERMES_PASS);
@@ -362,12 +379,12 @@ public class KioskActivity extends Activity {
                                 webViewStarted = false;
                                 mainFrameFailed = true;
                                 status.setVisibility(View.VISIBLE);
-                                status.setText("Hermes loopback unavailable");
+                                status.setText("AI TEST Agent loopback unavailable");
                                 return;
                             }
                             activeUrl = hermesTarget;
                             hermesLoginAttempted = signedIn;
-                            status.setText("Loading Hermes");
+                            status.setText("Loading AI TEST Agent");
                             android.util.Log.i("BoardfarmKiosk", "load Hermes signedIn="
                                     + signedIn + " url=" + hermesTarget + " gen=" + loadGen);
                             // Avoid stopLoading(): it can leave the document as about:blank
@@ -401,11 +418,14 @@ public class KioskActivity extends Activity {
         cookies.setAcceptCookie(true);
         cookies.setAcceptThirdPartyCookies(webView, true);
         WebViewTune.apply(webView);
-        MicAccess.attach(this, webView);
+        usbMicBridge = MicAccess.attach(this, webView);
         webView.setWebViewClient(new WebViewClient() {
             @Override
             public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
                 android.util.Log.i("BoardfarmKiosk", "onPageStarted url=" + url);
+                if ("hermes".equals(activeAppId)) {
+                    MicAccess.patchGetUserMedia(view);
+                }
             }
 
             @Override
@@ -422,6 +442,8 @@ public class KioskActivity extends Activity {
                     return;
                 }
                 if ("hermes".equals(activeAppId)) {
+                    view.evaluateJavascript(WebViewTune.HERMES_PERF_JS, null);
+                    MicAccess.patchGetUserMedia(view);
                     probeHermesDocument(view, 0);
                     return;
                 }
@@ -513,7 +535,7 @@ public class KioskActivity extends Activity {
                             + hermesBlankRetries);
                     if (hermesBlankRetries >= 3) {
                         status.setVisibility(View.VISIBLE);
-                        status.setText("Hermes blank (see log)");
+                        status.setText("AI TEST Agent blank (see log)");
                         handler.removeCallbacks(loadWatchdog);
                         return;
                     }
@@ -521,7 +543,7 @@ public class KioskActivity extends Activity {
                     pageReady = false;
                     webViewStarted = false;
                     status.setVisibility(View.VISIBLE);
-                    status.setText("Hermes blank — retrying");
+                    status.setText("AI TEST Agent blank — retrying");
                     handler.postDelayed(new Runnable() {
                         @Override
                         public void run() {
@@ -557,6 +579,10 @@ public class KioskActivity extends Activity {
         WifiBootHelper.setListener(null);
         unwatchNetwork();
         handler.removeCallbacksAndMessages(null);
+        if (usbMicBridge != null) {
+            usbMicBridge.stopAll();
+            usbMicBridge = null;
+        }
         if (webView != null) {
             webView.destroy();
             webView = null;
@@ -578,7 +604,7 @@ public class KioskActivity extends Activity {
                 return app.label;
             }
         }
-        return "Dashboard";
+        return "BoardFarm View";
     }
 
     private String activeOrigin() {
