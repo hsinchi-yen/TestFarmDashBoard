@@ -55,39 +55,6 @@ public class KioskActivity extends Activity {
     private static final long PROXY_READY_MS = 3000L;
     private static final int DOM_PROBE_MAX = 8;
 
-    /**
-     * Packages allowed to run while Boardfarm holds lock task.
-     *
-     * <p>Beyond the companion Hermes Agent, this lists the standalone browsers we may
-     * need to fall back to. The System WebView never offers the USB microphone to a
-     * page: Android's policy does list it as an available input
-     * ({@code AUDIO_DEVICE_IN_USB_DEVICE @:card=3;device=0}) but keeps routing capture
-     * to the built-in mic, and WebView neither enumerates the USB input nor forwards
-     * device hotplug to the page. A full browser owns its own {@code AudioRecord} and
-     * can honour a {@code deviceId} constraint, so it is the remaining way to reach
-     * that microphone. Listing a package that is not installed is harmless.
-     *
-     * <p>The loopback proxy that gives Hermes its secure context binds
-     * {@code 127.0.0.1:9120} in this process, and Android does not isolate app network
-     * namespaces, so any of these browsers can use that origin — verified by reaching
-     * it with {@code nc} from an adb shell. This activity must stay alive to serve it.
-     */
-    private static final String[] LOCK_TASK_COMPANIONS = new String[]{
-            "com.technexion.hermesagent",
-            "com.android.chrome",        // Chrome
-            "org.chromium.chrome",       // Chromium builds
-            "com.opera.browser",         // Opera
-            "org.mozilla.firefox",       // Firefox (separate media stack)
-    };
-
-    /** This package plus {@link #LOCK_TASK_COMPANIONS}, resolved at call time. */
-    private String[] lockTaskPackages() {
-        String[] all = new String[LOCK_TASK_COMPANIONS.length + 1];
-        all[0] = getPackageName();
-        System.arraycopy(LOCK_TASK_COMPANIONS, 0, all, 1, LOCK_TASK_COMPANIONS.length);
-        return all;
-    }
-
     private static final class AppEntry {
         final String id;
         final String label;
@@ -643,7 +610,11 @@ public class KioskActivity extends Activity {
             return;
         }
         ComponentName admin = new ComponentName(this, DeviceAdmin.class);
-        dpm.setLockTaskPackages(admin, lockTaskPackages());
+        // Allow the companion Hermes Agent APK to open while Boardfarm is locked.
+        dpm.setLockTaskPackages(admin, new String[]{
+                getPackageName(),
+                "com.technexion.hermesagent"
+        });
         if (dpm.isLockTaskPermitted(getPackageName())) {
             try {
                 startLockTask();
